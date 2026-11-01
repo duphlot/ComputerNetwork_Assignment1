@@ -4,17 +4,20 @@ import os
 import threading
 import time
 from typing import Tuple, List, Dict, Any, Optional
+from src.common.constants import ANY_IP, DEFAULT_SERVER_PORT
 from src.common.network import generate_token
+from .constants import (HEALTH_CHECK_INTERVAL, HEALTH_CHECK_MAX_MISSES, PBKDF2_ITERATIONS, SALT_BYTES,
+                        STATUS_BAD_REQUEST, STATUS_CONFLICT, STATUS_FORBIDDEN, STATUS_NOT_FOUND,
+                        STATUS_OK, STATUS_SERVER_ERROR, STATUS_UNAUTHORIZED)
 
 class ServerState:
-    def __init__(self, ip: str = "0.0.0.0", port: int = 8000):
+    def __init__(self, ip: str = ANY_IP, port: int = DEFAULT_SERVER_PORT):
         self.ip = ip
         self.port = int(port)
         
-        self.accounts = []
         self.credentials: Dict[str, Tuple[bytes, bytes]] = {}
         
-        self.auth_token_storage: List[str] = []
+        self.auth_token_storage: set[str] = set()
         self.auth_peer: Dict[str, Optional[str]] = {}
         self.token_username: Dict[str, Optional[str]] = {}
         self.username_peer: Dict[str, Optional[str]] = {}
@@ -33,7 +36,7 @@ class ServerState:
 
     @staticmethod
     def _hash_password(password: str, salt: bytes) -> bytes:
-        return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 100_000)
+        return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, PBKDF2_ITERATIONS)
 
     def _check_password(self, username: str, password: str) -> bool:
         record = self.credentials.get(username)
@@ -44,30 +47,50 @@ class ServerState:
 
     def register_user(self, username: str, password: str) -> Tuple[int, str]:
         if not username or not password:
-            return 400, "Missing username or password"
+            return STATUS_BAD_REQUEST, "Missing username or password"
+        salt = os.urandom(SALT_BYTES)
+        digest = self._hash_password(password, salt)
         with self.lock:
-            if username in self.accounts:
-                return 409, "Username already exists"
-            self.accounts.append(username)
-            salt = os.urandom(16)
-            self.credentials[username] = (salt, self._hash_password(password, salt))
-        return 200, "Registered"
+            if username in self.credentials:
+                return STATUS_CONFLICT, "Username already exists"
+            self.credentials[username] = (salt, digest)
+        return STATUS_OK, "Registered"
 
     def login_user(self, username: str, password: str) -> Tuple[int, str, str | None]:
         if not username or not password:
-            return 400, "Missing username or password", None
+            return STATUS_BAD_REQUEST, "Missing username or password", None
         if not self._check_password(username, password):
-            return 401, "Invalid credentials", None
+            return STATUS_UNAUTHORIZED, "Invalid credentials", None
         with self.lock:
-            if username in self.username_peer and self.username_peer[username]:
-                return 403, "User already logged in elsewhere", None
-            if username in self.username_token and self.username_token[username]:
-                return 403, "User already logged in elsewhere", None
-        token = self.create_session()
-        with self.lock:
+            if self.username_token.get(username) or self.username_peer.get(username):
+                return STATUS_FORBIDDEN, "User already logged in elsewhere", None
+            token = self._create_session_locked()
             self.token_username[token] = username
             self.username_token[username] = token
-        return 200, "Logged in", token
+        return STATUS_OK, "Logged in", token
+
+    def authenticate(self, username: str, password: str, ip: str, port: int,
+                     register: bool = False) -> Tuple[int, str, str | None]:
+        if register:
+            code, msg = self.register_user(username, password)
+            if code != STATUS_OK:
+                return code, msg, None
+        code, msg, token = self.login_user(username, password)
+        if code != STATUS_OK:
+            return code, msg, None
+        code, msg, _ = self.register_peer(token, ip, port)
+        if code != STATUS_OK:
+            self.destroy_session(token)
+            return code, msg, None
+        return STATUS_OK, "Logged in", token
+
+    def disconnect_peer(self, ip: str, port: int) -> bool:
+        with self.lock:
+            info = self.active_peers.get(f"{ip}:{port}")
+            token = info.get("auth_token") if info else None
+        if token is None:
+            return False
+        return self.destroy_session(token)[0]
 
     def _remove_peer(self, peer_key: str):
         peer_info = self.active_peers.pop(peer_key, None)
@@ -79,12 +102,7 @@ class ServerState:
                 if uname in members:
                     members.remove(uname)
             self.peer_channels.pop(uname, None)
-        for channel_name, members in self.channels.items():
-            if peer_key in members:
-                members.remove(peer_key)
-        
-        self.peer_channels.pop(peer_key, None)
-        
+
         tokens_to_clear = [token for token, key in self.auth_peer.items() if key == peer_key]
         for token in tokens_to_clear:
             self.auth_peer[token] = None
@@ -94,16 +112,18 @@ class ServerState:
         with self.lock:
             return token in self.auth_token_storage
 
-    def create_session(self) -> str:
+    def _create_session_locked(self) -> str:
         auth_token = generate_token()
-        with self.lock:
-            while auth_token in self.auth_token_storage:
-                auth_token = generate_token()
-            
-            self.auth_token_storage.append(auth_token)
-            self.auth_peer[auth_token] = None
-            self.token_username[auth_token] = None
+        while auth_token in self.auth_token_storage:
+            auth_token = generate_token()
+        self.auth_token_storage.add(auth_token)
+        self.auth_peer[auth_token] = None
+        self.token_username[auth_token] = None
         return auth_token
+
+    def create_session(self) -> str:
+        with self.lock:
+            return self._create_session_locked()
 
     def destroy_session(self, token: str) -> Tuple[bool, str]:
         msg = "No session token found"
@@ -114,7 +134,7 @@ class ServerState:
             username = self.token_username.pop(token, None)
             
             if token in self.auth_token_storage:
-                self.auth_token_storage.remove(token)
+                self.auth_token_storage.discard(token)
                 msg = "Logged out successful"
                 success = True
             
@@ -127,12 +147,12 @@ class ServerState:
                 
         return success, msg
 
-    def handle_login(self, username: str, password: str):
-        auth_token = self.create_session()
-
     def add_peer(self, token: str, ip: str, port: int, username: str | None = None) -> Tuple[bool, str, str]:
         key = f"{ip}:{port}"
         with self.lock:
+            existing = self.active_peers.get(key)
+            if existing and existing.get("username") != username:
+                return False, "Address already in use", ""
             if username and username in self.username_peer and self.username_peer[username]:
                 old_key = self.username_peer[username]
                 if old_key:
@@ -153,28 +173,27 @@ class ServerState:
     def register_peer(self, token: str, ip: str, port: int) -> Tuple[int, str, str]:
         with self.lock:
             if token not in self.auth_token_storage:
-                return 401, "Unauthorized", ""
+                return STATUS_UNAUTHORIZED, "Unauthorized", ""
             username = self.token_username.get(token)
             if not username:
-                return 403, "Forbidden", ""
+                return STATUS_FORBIDDEN, "Forbidden", ""
         success, msg, key = self.add_peer(token, ip, port, username=username)
-        if not success and msg == "Username already has an active peer":
-            return 409, msg, ""
-        return (200 if success else 500), msg, key
+        if not success:
+            return STATUS_CONFLICT, msg, ""
+        return STATUS_OK, msg, key
 
     def deregister_peer(self, token: str, ip: str, port: int) -> Tuple[int, str]:
         key = f"{ip}:{port}"
         with self.lock:
             if key not in self.active_peers:
-                return 404, "Peer not found"
+                return STATUS_NOT_FOUND, "Peer not found"
             
             if self.active_peers[key].get("auth_token") != token:
-                return 403, "Auth token mismatch - cannot revoke"
-            
-            self._remove_peer(key)
-        
+                return STATUS_FORBIDDEN, "Auth token mismatch - cannot revoke"
+
+        self.destroy_session(token)
         print(f"[SERVER] Peer at {ip}:{port} revoked info")
-        return 200, "Peer no longer discoverable"
+        return STATUS_OK, "Peer no longer discoverable"
 
     def get_active_peer_list(self) -> List[Dict[str, Any]]:
         with self.lock:
@@ -200,20 +219,19 @@ class ServerState:
     def join_channel(self, token: str, channel_name: str) -> Tuple[int, str]:
         with self.lock:
             if token not in self.auth_token_storage:
-                return 401, "Unauthorized"
+                return STATUS_UNAUTHORIZED, "Unauthorized"
             username = self.token_username.get(token)
             if not username:
-                return 403, "Unknown user"
-            peer_key = self.username_peer.get(username)
+                return STATUS_FORBIDDEN, "Unknown user"
             if channel_name in self.private_channels:
                 meta = self.private_channels[channel_name]
                 allowed = meta.get("allowed", set())
                 if username not in allowed and username != meta.get("owner"):
-                    return 403, "Not allowed to join private channel"
+                    return STATUS_FORBIDDEN, "Not allowed to join private channel"
                 self.channels.setdefault(channel_name, [])
             else:
                 if channel_name not in self.channels:
-                    return 404, "Channel does not exist"
+                    return STATUS_NOT_FOUND, "Channel does not exist"
 
             peer_chans = self.peer_channels.setdefault(username, [])
             if channel_name not in peer_chans:
@@ -224,41 +242,43 @@ class ServerState:
                 channel_peers.append(username)
                 
         print(f"[SERVER] User {username} joined channel '{channel_name}'")
-        return 200, f"Joined channel '{channel_name}'"
+        return STATUS_OK, f"Joined channel '{channel_name}'"
 
     def create_private_channel(self, token: str, name: str) -> Tuple[int, str]:
         if not name:
-            return 400, "Missing channel name"
+            return STATUS_BAD_REQUEST, "Missing channel name"
         with self.lock:
             if token not in self.auth_token_storage:
-                return 401, "Unauthorized"
+                return STATUS_UNAUTHORIZED, "Unauthorized"
             owner = self.token_username.get(token)
             if not owner:
-                return 403, "Unknown user"
+                return STATUS_FORBIDDEN, "Unknown user"
             if name in self.private_channels or name in self.channels:
-                return 409, "Channel name already exists"
+                return STATUS_CONFLICT, "Channel name already exists"
             allowed = set()
             allowed.add(owner)
             self.private_channels[name] = {"owner": owner, "allowed": allowed}
             self.channels.setdefault(name, [])
             self.peer_channels.setdefault(owner, []).append(name)
             self.channels[name].append(owner)
-        return 200, "Private channel created"
+        return STATUS_OK, "Private channel created"
 
     def add_private_member(self, token: str, channel_name: str, username_to_add: str) -> Tuple[int, str]:
         with self.lock:
             if token not in self.auth_token_storage:
-                return 401, "Unauthorized"
+                return STATUS_UNAUTHORIZED, "Unauthorized"
             actor = self.token_username.get(token)
             if not actor:
-                return 403, "Unknown user"
+                return STATUS_FORBIDDEN, "Unknown user"
             meta = self.private_channels.get(channel_name)
             if not meta:
-                return 404, "Private channel not found"
+                return STATUS_NOT_FOUND, "Private channel not found"
             if meta.get("owner") != actor:
-                return 403, "Only owner can add members"
+                return STATUS_FORBIDDEN, "Only owner can add members"
+            if username_to_add not in self.credentials:
+                return STATUS_NOT_FOUND, "User not found"
             meta.setdefault("allowed", set()).add(username_to_add)
-        return 200, "Member added"
+        return STATUS_OK, "Member added"
 
     def get_private_channels_for_user(self, token: str) -> Optional[List[Dict[str, Any]]]:
         with self.lock:
@@ -297,21 +317,23 @@ class ServerState:
     def _health_check_worker(self):
         while self.health_check_running:
             with self.lock:
-                keys_to_remove = []
-                for key, peer_info in list(self.active_peers.items()):
-                    ip = peer_info["ip"]
-                    port = peer_info["port"]
-                    username = peer_info.get("username")
-                    if self.ping_peer(ip, port, expected_username=username):
+                snapshot = [(key, info["ip"], info["port"], info.get("username"), info["auth_token"])
+                            for key, info in self.active_peers.items()]
+            results = [(key, token, self.ping_peer(ip, port, expected_username=username))
+                       for key, ip, port, username, token in snapshot]
+            with self.lock:
+                for key, token, alive in results:
+                    peer_info = self.active_peers.get(key)
+                    if peer_info is None or peer_info["auth_token"] != token:
+                        continue
+                    if alive:
                         peer_info["dead_counter"] = 0
-                    else:
-                        peer_info["dead_counter"] = peer_info.get("dead_counter", 0) + 1
-                        if peer_info["dead_counter"] >= 10:
-                            keys_to_remove.append(key)
-                            print(f"[SERVER] Peer at {key} removed due to health check failure")
-                for key in keys_to_remove:
-                    self._remove_peer(key)
-            time.sleep(2)
+                        continue
+                    peer_info["dead_counter"] = peer_info.get("dead_counter", 0) + 1
+                    if peer_info["dead_counter"] >= HEALTH_CHECK_MAX_MISSES:
+                        print(f"[SERVER] Peer at {key} removed due to health check failure")
+                        self._remove_peer(key)
+            time.sleep(HEALTH_CHECK_INTERVAL)
 
     def start_health_check(self):
         if self.health_check_running:
