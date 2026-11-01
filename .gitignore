@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Secrets / keys
+.env
+*.pem
+*.key
+
+# App runtime data
+shared_files/*
+!shared_files/.gitkeep
+received_files/
+downloads/
+*.log
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/
