@@ -22,6 +22,7 @@ The current version supports MIME type detection, content loading and header for
 """
 import datetime
 import os
+import http
 import mimetypes
 from .dictionary import CaseInsensitiveDict
 
@@ -248,6 +249,21 @@ class Response():
         header_str = status_line + "\r\n".join(header_lines) + "\r\n\r\n"
         
         return header_str.encode('utf-8')
+
+
+    def assemble(self, status_code, body=b"", content_type="text/html", extra_headers=None):
+        headers = {
+            "Cache-Control": "no-cache",
+            "Content-Type": content_type,
+            "Content-Length": "{}".format(len(body)),
+            "Date": datetime.datetime.now(datetime.timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT"),
+            "Connection": "close",
+            "Server": "Streaprous/1.0",
+        }
+        headers.update(extra_headers or {})
+        lines = ["HTTP/1.1 {} {}".format(status_code, http.HTTPStatus(status_code).phrase)]
+        lines += ["{}: {}".format(key, value) for key, value in headers.items()]
+        return ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8") + body
 
 
     def build_notfound(self):

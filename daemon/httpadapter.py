@@ -23,9 +23,11 @@ Request and Response objects to handle client-server communication.
 from .request import Request
 from .response import Response
 from .dictionary import CaseInsensitiveDict
+from .authenticator import authenticator as shared_authenticator
 
 import asyncio
 import inspect
+import json
 import time
 
 # Import streaprous raw connection functions
@@ -98,6 +100,7 @@ class HttpAdapter:
         self.conn_info = None
         #: raw socket for streaprous communication
         self.raw_socket = None
+        self.authenticator = shared_authenticator
 
     def handle_client(self, conn, addr, routes):
         """
@@ -124,6 +127,7 @@ class HttpAdapter:
         # Handle the request
         msg = conn.recv(1024).decode()
         req.prepare(msg, routes)
+        auth_response = self.process_auth(req)
         print("[HttpAdapter] Invoke handle_client connection {}".format(addr))
 
         # Handle request hook
@@ -142,6 +146,9 @@ class HttpAdapter:
             response = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"
 
         #print("[HttpAdapter] Response content {}".format(response))
+        if auth_response is not None:
+            response = auth_response
+
         conn.sendall(response)
         conn.close()
 
@@ -174,6 +181,7 @@ class HttpAdapter:
         # Prepare request
         msg = data.decode("utf-8")
         req.prepare(msg, routes)
+        auth_response = self.process_auth(req)
         
         # Handle request hook
         if req.hook:
@@ -185,21 +193,83 @@ class HttpAdapter:
             # Build response - returns bytes
             response = resp.build_response(req)
         
+        if auth_response is not None:
+            response = auth_response
+
         # Send response using streaprous raw connection
         response = response if isinstance(response, bytes) else response.encode("utf-8")
         print(f"[HttpAdapter] HTTP Response ({len(response)} bytes): {response[:200]}")
-        #
-        # TODO run_conn_send packet
-        # run_conn_send(..)
+        run_conn_send(raw_socket, conn_info, response)
         
         # Wait longer to ensure response is transmitted, client processes it, and sends ACK
         import time
         time.sleep(5.0)
         
         # Close connection with FIN packet
-        #
-        # TODO run_conn_send packet
-        # close_connection(...)
+        close_connection(raw_socket, conn_info)
+
+    def process_auth(self, req):
+        try:
+            if req.path == "/login" and req.method == "POST":
+                return self.handle_login(req)
+            if req.path == "/logout" and req.method == "POST":
+                return self.handle_logout(req)
+            user = self.authenticator.identify(req.headers, req.cookies)
+            if user is None and self.requires_auth(req):
+                return self.reject(req)
+            if req.path == "/online" and req.method == "GET":
+                return self.handle_online()
+            if req.hook:
+                return self.run_hook(req)
+        except Exception as e:
+            print("[HttpAdapter] Error handling auth: {}".format(e))
+            return self.response.assemble(500)
+        return None
+
+    def requires_auth(self, req):
+        if req.path in ("/login", "/login.html"):
+            return False
+        return req.hook is not None or req.path.endswith(".html") or req.path == "/online"
+
+    def session_cookie(self, value, max_age):
+        return "session={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}".format(value, max_age)
+
+    def basic_challenge(self):
+        return {"WWW-Authenticate": 'Basic realm="StreapRous", charset="UTF-8"'}
+
+    def handle_login(self, req):
+        username, password = req.credentials()
+        ip, port = self.connaddr if self.connaddr else (None, None)
+        token = self.authenticator.login(username, password, ip, port)
+        if token is None:
+            return self.response.assemble(401, b"<html><body><h1>401 Unauthorized</h1><p>Invalid username or password.</p><a href=\"/login.html\">Back to login</a></body></html>", extra_headers=self.basic_challenge())
+        headers = {"Location": "/index.html", "Set-Cookie": self.session_cookie(token, 3600)}
+        return self.response.assemble(303, extra_headers=headers)
+
+    def handle_online(self):
+        payload = json.dumps(self.authenticator.online_users()).encode("utf-8")
+        return self.response.assemble(200, payload, content_type="application/json")
+
+    def handle_logout(self, req):
+        self.authenticator.logout(req.cookies.get("session"))
+        headers = {"Location": "/login.html", "Set-Cookie": self.session_cookie("", 0)}
+        return self.response.assemble(303, extra_headers=headers)
+
+    def reject(self, req):
+        browsing = req.hook is None and req.method == "GET" and "authorization" not in req.headers
+        if browsing:
+            return self.response.assemble(303, extra_headers={"Location": "/login.html"})
+        return self.response.assemble(401, b"401 Unauthorized", extra_headers=self.basic_challenge())
+
+    def run_hook(self, req):
+        result = req.hook(req.headers, req.body)
+        if inspect.isawaitable(result):
+            result = asyncio.run(result)
+        if isinstance(result, (dict, list)):
+            result = json.dumps(result)
+        if isinstance(result, str):
+            result = result.encode("utf-8")
+        return self.response.assemble(200, result or b"", content_type="application/json")
 
     async def handle_client_coroutine(self, reader, writer):
         """

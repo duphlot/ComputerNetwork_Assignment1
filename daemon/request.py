@@ -18,6 +18,9 @@ This module provides a Request object to manage and persist
 request settings (cookies, auth, proxies).
 """
 from .dictionary import CaseInsensitiveDict
+import json
+from urllib.parse import parse_qsl, urlsplit
+
 
 class Request():
     """The fully mutable "class" `Request <Request>` object,
@@ -110,17 +113,13 @@ class Request():
         # Prepare the request line from the request header
         print("[Request] prepare request missg {}".format(request))
         self.method, self.path, self.version = self.extract_request_line(request)
+        self.path = self.strip_query(self.path)
         print("[Request] {} path {} version {}".format(self.method, self.path, self.version))
 
-        #
-        # TODO:  Parse headers and body 
-        # with self.fetch_headers_body(request)
-        # and self.prepare_headers(self._raw_headers)
-        #
 
-        # self._raw_headers = ... 
-        # self._raw_body =...
-        # self.headers = ...
+        self._raw_headers, self._raw_body = self.fetch_headers_body(request)
+        self.body = self._raw_body
+        self.headers = self.prepare_headers(self._raw_headers)
         
         self.prepare_headers(self._raw_headers)
         print("[Request] Parsed headers: {}".format(self.headers))
@@ -143,11 +142,33 @@ class Request():
             #
 
         cookies = self.headers.get('cookie', '')
-            #
-            #  TODO: implement the cookie function here
-            #        by parsing the header            #
+        self.cookies = self.parse_cookies(cookies)
 
         return
+
+    def strip_query(self, path):
+        path = urlsplit(path).path
+        return '/index.html' if path == '/' else path
+
+    def parse_cookies(self, header):
+        cookies = {}
+        for pair in header.split(';'):
+            key, separator, value = pair.strip().partition('=')
+            if separator:
+                cookies[key] = value
+        return cookies
+
+    def credentials(self):
+        if 'application/json' in self.headers.get('content-type', ''):
+            try:
+                payload = json.loads(self.body)
+            except json.JSONDecodeError:
+                return '', ''
+            if not isinstance(payload, dict):
+                return '', ''
+            return str(payload.get('username', '')), str(payload.get('password', ''))
+        form = dict(parse_qsl(self.body, keep_blank_values=True))
+        return form.get('username', ''), form.get('password', '')
 
     def prepare_body(self, data, files, json=None):
         self.prepare_content_length(self.body)
