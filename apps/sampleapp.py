@@ -25,6 +25,7 @@ import importlib.util
 import json
 
 from   daemon import StreapRous
+from   daemon import auth
 
 app = StreapRous()
 
@@ -80,6 +81,29 @@ async def hello(headers, body):
     # Convert to JSON string
     json_str = json.dumps(data)
     return (json_str.encode("utf-8"))
+
+@app.route('/login', methods=['POST'])
+def login_user(headers, body):
+    username, password = auth.read_credentials(headers, body)
+    if not auth.verify_user(username, password):
+        return auth.unauthorized(auth.INVALID_LOGIN_PAGE)
+    token = auth.create_session(
+        username, headers.get("x-peer-ip"), headers.get("x-peer-port")
+    )
+    cookie = auth.session_cookie(token, 3600)
+    return auth.redirect("/index.html", {"Set-Cookie": cookie})
+
+@app.route('/logout', methods=['POST'])
+def logout_user(headers, body):
+    auth.destroy_session(headers.get("x-session"))
+    cookie = auth.session_cookie("", 0)
+    return auth.redirect("/login.html", {"Set-Cookie": cookie})
+
+@app.route('/online', methods=['GET'])
+def online_users(headers, body):
+    if headers.get("x-user") is None:
+        return auth.unauthorized()
+    return auth.online_sessions()
 
 def create_sampleapp(ip, port):
     # Prepare and launch the RESTful application

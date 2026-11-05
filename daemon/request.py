@@ -18,6 +18,9 @@ This module provides a Request object to manage and persist
 request settings (cookies, auth, proxies).
 """
 from .dictionary import CaseInsensitiveDict
+import base64
+import binascii
+from urllib.parse import urlsplit
 
 class Request():
     """The fully mutable "class" `Request <Request>` object,
@@ -110,17 +113,13 @@ class Request():
         # Prepare the request line from the request header
         print("[Request] prepare request missg {}".format(request))
         self.method, self.path, self.version = self.extract_request_line(request)
+        self.path = self.strip_query(self.path)
         print("[Request] {} path {} version {}".format(self.method, self.path, self.version))
 
-        #
-        # TODO:  Parse headers and body 
-        # with self.fetch_headers_body(request)
-        # and self.prepare_headers(self._raw_headers)
-        #
 
-        # self._raw_headers = ... 
-        # self._raw_body =...
-        # self.headers = ...
+        self._raw_headers, self._raw_body = self.fetch_headers_body(request)
+        self.body = self._raw_body
+        self.headers = self.prepare_headers(self._raw_headers)
         
         self.prepare_headers(self._raw_headers)
         print("[Request] Parsed headers: {}".format(self.headers))
@@ -143,11 +142,22 @@ class Request():
             #
 
         cookies = self.headers.get('cookie', '')
-            #
-            #  TODO: implement the cookie function here
-            #        by parsing the header            #
+        self.cookies = self.parse_cookies(cookies)
+        self.prepare_auth(self.headers.get('authorization'))
 
         return
+
+    def strip_query(self, path):
+        path = urlsplit(path).path
+        return '/index.html' if path == '/' else path
+
+    def parse_cookies(self, header):
+        cookies = {}
+        for pair in header.split(';'):
+            key, separator, value = pair.strip().partition('=')
+            if separator:
+                cookies[key] = value
+        return cookies
 
     def prepare_body(self, data, files, json=None):
         self.prepare_content_length(self.body)
@@ -169,10 +179,18 @@ class Request():
 
 
     def prepare_auth(self, auth, url=""):
-        #
-        # TODO prepare the request authentication
-        #
-	# self.auth = ...
+        self.auth = None
+        scheme, _, encoded = (auth or "").partition(" ")
+        if scheme.lower() != "basic":
+            return
+        try:
+            raw = base64.b64decode(encoded.strip(), validate=True)
+            decoded = raw.decode("utf-8")
+        except (binascii.Error, UnicodeDecodeError, ValueError):
+            return
+        username, separator, password = decoded.partition(":")
+        if separator:
+            self.auth = (username, password)
         return
 
     def prepare_cookies(self, cookies):
