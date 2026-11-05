@@ -4,6 +4,15 @@ import unittest
 from src.common.packet import MAX_SACK_BLOCKS, MSS
 from src.common.transport.interfaces import LOSS_TIMEOUT
 from src.common.transport.reliability import SelectiveRepeatReceiver, SelectiveRepeatSender
+from src.common.transport.rtt import INITIAL_RTO
+
+OUT_OF_ORDER_SEGMENTS = 5
+ACK_DELAY = 0.01
+ROUND_TIME = 0.5
+MAX_ROUNDS = 50
+OBSERVED_RETRIES = 5
+TRANSFER_SEGMENTS = 6
+RECEIVER_SEGMENTS = 3
 
 
 class TestSelectiveRepeatSender(unittest.TestCase):
@@ -238,6 +247,78 @@ class TestSelectiveRepeatReceiver(unittest.TestCase):
                     expected = stream[read_pos : min(ack, read_pos + count)]
                     self.assertEqual(r.read(count), expected)
                     read_pos += len(expected)
+
+
+class TestKnownReliabilityIssues(unittest.TestCase):
+    def send_with_first_segment_lost(self, count):
+        s = SelectiveRepeatSender()
+        r = SelectiveRepeatReceiver()
+        s.write(bytes((count + 1) * MSS))
+        segments = s.next_segments((count + 1) * MSS, 0)
+        results = []
+        for index, (seq, data) in enumerate(segments[1:], 1):
+            r.on_segment(seq, data)
+            results.append(s.on_ack(r.ack(), r.sack_blocks(), ACK_DELAY * index))
+        return s, segments, results
+
+    def test_retransmission_is_not_blocked_by_zero_window(self):
+        s = SelectiveRepeatSender()
+        s.write(bytes(4 * MSS))
+        segments = s.next_segments(4 * MSS, 0)
+        s.on_ack(0, [(MSS, 4 * MSS)], ACK_DELAY)
+        retransmit_time = INITIAL_RTO + 1
+        s.on_timeout(retransmit_time)
+        self.assertEqual(s.next_segments(0, retransmit_time), [segments[0]])
+
+    def test_transfer_completes_with_window_limited_by_receiver_space(self):
+        capacity = RECEIVER_SEGMENTS * MSS
+        stream = bytes(n % 251 for n in range(TRANSFER_SEGMENTS * MSS))
+        s = SelectiveRepeatSender()
+        r = SelectiveRepeatReceiver(capacity)
+        s.write(stream)
+        lost = {0}
+        received = bytearray()
+        rwnd = capacity
+        now = 0.0
+        for _ in range(MAX_ROUNDS):
+            window = max(0, rwnd - s.bytes_in_flight())
+            for seq, data in s.next_segments(window, now):
+                if seq in lost:
+                    lost.discard(seq)
+                    continue
+                r.on_segment(seq, data)
+            received.extend(r.read(capacity))
+            s.on_ack(r.ack(), r.sack_blocks(), now + ROUND_TIME)
+            rwnd = r.rwnd()
+            now += ROUND_TIME
+            s.on_timeout(now)
+            if len(received) == len(stream):
+                break
+        self.assertEqual(bytes(received), stream)
+
+    def test_duplicate_acks_carrying_sack_are_counted(self):
+        _, _, results = self.send_with_first_segment_lost(OUT_OF_ORDER_SEGMENTS)
+        self.assertTrue(all(result.is_dup for result in results))
+        self.assertTrue(any(result.triple_dup for result in results))
+
+    def test_triple_duplicate_ack_retransmits_before_timeout(self):
+        s, segments, _ = self.send_with_first_segment_lost(OUT_OF_ORDER_SEGMENTS)
+        now = ACK_DELAY * OUT_OF_ORDER_SEGMENTS
+        self.assertLess(now, INITIAL_RTO)
+        self.assertEqual(s.next_segments(MSS, now), [segments[0]])
+
+    def test_retransmission_timeout_doubles_after_each_retry(self):
+        s = SelectiveRepeatSender(max_retries=OBSERVED_RETRIES + 1)
+        s.write(bytes(MSS))
+        s.next_segments(MSS, 0.0)
+        intervals = []
+        for _ in range(OBSERVED_RETRIES):
+            deadline = s.next_timeout()
+            s.on_timeout(deadline)
+            s.next_segments(MSS, deadline)
+            intervals.append(s.next_timeout() - deadline)
+        for earlier, later in zip(intervals, intervals[1:]):
+            self.assertAlmostEqual(later, earlier * 2)
 
 
 if __name__ == "__main__":
