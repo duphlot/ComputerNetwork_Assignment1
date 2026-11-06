@@ -125,3 +125,11 @@ def redirect(location, extra_headers=None):
 
 def unauthorized(body=b"401 Unauthorized"):
     return (401, {"WWW-Authenticate": CHALLENGE}, body)
+
+
+def login_required(handler):
+    def wrapper(headers, body):
+        if headers.get("x-user") is None:
+            return unauthorized()
+        return handler(headers, body)
+    return wrapper
