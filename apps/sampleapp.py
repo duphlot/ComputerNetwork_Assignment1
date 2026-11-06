@@ -26,6 +26,8 @@ import json
 
 from   daemon import StreapRous
 from   daemon import auth
+from   daemon import chat
+from   daemon import peer
 
 app = StreapRous()
 
@@ -104,6 +106,108 @@ def online_users(headers, body):
     if headers.get("x-user") is None:
         return auth.unauthorized()
     return auth.online_sessions()
+
+
+
+
+
+
+@app.route('/submit-info', methods=['POST'])
+@auth.login_required
+def submit_info(headers, body):
+    return chat.handle(
+        chat.submit_info, headers["x-user"], body, headers.get("x-peer-ip")
+    )
+
+@app.route('/add-list', methods=['POST'])
+@auth.login_required
+def add_list(headers, body):
+    return chat.handle(chat.add_to_list, headers["x-user"])
+
+@app.route('/get-list', methods=['GET'])
+@auth.login_required
+def get_list(headers, body):
+    return chat.handle(chat.get_list)
+
+@app.route('/channels', methods=['GET'])
+@auth.login_required
+def channels(headers, body):
+    return chat.handle(chat.list_channels, headers["x-user"])
+
+@app.route('/join-channel', methods=['POST'])
+@auth.login_required
+def join_channel(headers, body):
+    return chat.handle(chat.join_channel, headers["x-user"], body)
+
+@app.route('/send-message', methods=['POST'])
+@auth.login_required
+def send_message(headers, body):
+    return chat.handle(chat.post_message, headers["x-user"], body)
+
+@app.route('/get-messages', methods=['GET'])
+@auth.login_required
+def get_messages(headers, body):
+    return chat.handle(
+        chat.get_messages, headers["x-user"], headers.get("x-query")
+    )
+
+@app.route('/notifications', methods=['GET'])
+@auth.login_required
+def notifications(headers, body):
+    return chat.handle(chat.notifications, headers["x-user"])
+
+@app.route('/remove-list', methods=['POST'])
+@auth.login_required
+def remove_list(headers, body):
+    return chat.handle(chat.remove_from_list, headers["x-user"])
+
+@app.route('/channel-members', methods=['GET'])
+@auth.login_required
+def channel_members(headers, body):
+    return chat.handle(
+        chat.channel_members, headers["x-user"], headers.get("x-query")
+    )
+
+@app.route('/ping', methods=['GET'])
+def ping(headers, body):
+    return {"status": "ok"}
+
+@app.route('/start-peer', methods=['POST'])
+@auth.login_required
+def start_peer(headers, body):
+    return chat.handle(peer.start, headers["x-user"], body)
+
+@app.route('/connect-peer', methods=['POST'])
+@auth.login_required
+def connect_peer(headers, body):
+    return chat.handle(peer.connect, headers["x-user"], body)
+
+@app.route('/send-peer', methods=['POST'])
+@auth.login_required
+def send_peer(headers, body):
+    return chat.handle(peer.send_direct, headers["x-user"], body)
+
+@app.route('/broadcast-peer', methods=['POST'])
+@auth.login_required
+def broadcast_peer(headers, body):
+    return chat.handle(peer.broadcast, headers["x-user"], body)
+
+@app.route('/send-channel', methods=['POST'])
+@auth.login_required
+def send_channel(headers, body):
+    return chat.handle(peer.send_channel, headers["x-user"], body)
+
+@app.route('/peer-messages', methods=['GET'])
+@auth.login_required
+def peer_messages(headers, body):
+    return chat.handle(
+        peer.read_messages, headers["x-user"], headers.get("x-query")
+    )
+
+@app.route('/peer-notifications', methods=['GET'])
+@auth.login_required
+def peer_notifications(headers, body):
+    return chat.handle(peer.notifications, headers["x-user"])
 
 def create_sampleapp(ip, port):
     # Prepare and launch the RESTful application

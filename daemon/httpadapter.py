@@ -265,6 +265,7 @@ class HttpAdapter:
                 "x-session": req.cookies.get("session"),
                 "x-peer-ip": peer[0],
                 "x-peer-port": peer[1],
+                "x-query": req.query or None,
             }
             for name in values:
                 req.headers.pop(name, None)

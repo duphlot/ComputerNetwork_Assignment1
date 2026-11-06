@@ -20,6 +20,7 @@ request settings (cookies, auth, proxies).
 from .dictionary import CaseInsensitiveDict
 import base64
 import binascii
+import posixpath
 from urllib.parse import urlsplit
 
 class Request():
@@ -113,6 +114,7 @@ class Request():
         # Prepare the request line from the request header
         print("[Request] prepare request missg {}".format(request))
         self.method, self.path, self.version = self.extract_request_line(request)
+        self.query = urlsplit(self.path).query
         self.path = self.strip_query(self.path)
         print("[Request] {} path {} version {}".format(self.method, self.path, self.version))
 
@@ -148,7 +150,7 @@ class Request():
         return
 
     def strip_query(self, path):
-        path = urlsplit(path).path
+        path = posixpath.normpath('/' + urlsplit(path).path.lstrip('/'))
         return '/index.html' if path == '/' else path
 
     def parse_cookies(self, header):
