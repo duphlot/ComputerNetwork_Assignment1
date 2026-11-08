@@ -1,13 +1,13 @@
-from .streaprous_rtt import RttEstimator
+from .streaprous_rtt import MAX_RTO, RttEstimator
 from .streaprous_packet import MAX_SACK_BLOCKS, MSS
 
 LOSS_TRIPLE_DUP_ACK = 1
 LOSS_TIMEOUT = 2
+MAX_RETRIES = 10
 
 
 class AckResult:
-    def __init__(self, acked_bytes=0, rtt_sample=None, is_dup=False,
-                 triple_dup=False):
+    def __init__(self, acked_bytes=0, rtt_sample=None, is_dup=False, triple_dup=False):
         self.acked_bytes = acked_bytes
         self.rtt_sample = rtt_sample
         self.is_dup = is_dup
@@ -15,7 +15,7 @@ class AckResult:
 
 
 class SelectiveRepeatSender:
-    def __init__(self, max_retries=10):
+    def __init__(self, max_retries=MAX_RETRIES):
         self.pending = bytearray()
         self.send_base = 0
         self.next_seq = 0
@@ -38,38 +38,35 @@ class SelectiveRepeatSender:
                 break
             if not record["due"]:
                 continue
-
             size = min(window, len(record["data"]))
-
             if size < len(record["data"]):
                 remainder = record.copy()
                 remainder["data"] = record["data"][size:]
                 remainder["retransmitted"] = True
                 self.unacked[seq + size] = remainder
                 record["data"] = record["data"][:size]
-
-            segments.append((seq, record["data"]))
             window -= size
             record["sent_at"] = now
-            record["deadline"] = now + self.rtt.timeout_interval()
+            rto = self.rtt.timeout_interval() * (2 ** record["backoff"])
+            record["deadline"] = now + min(MAX_RTO, rto)
             record["retries"] += 1
             record["retransmitted"] = True
             record["due"] = False
+            segments.append((seq, record["data"]))
 
         while window > 0 and self.pending:
             size = min(window, MSS, len(self.pending))
             if self.next_seq + size > 0xFFFFFFFF:
                 raise OverflowError("sequence numbers overflowed")
-
             seq = self.next_seq
             data = bytes(self.pending[:size])
             del self.pending[:size]
-
             self.unacked[seq] = {
                 "data": data,
                 "sent_at": now,
                 "deadline": now + self.rtt.timeout_interval(),
                 "retries": 0,
+                "backoff": 0,
                 "retransmitted": False,
                 "rtt_sampled": False,
                 "due": False,
@@ -82,6 +79,7 @@ class SelectiveRepeatSender:
 
     def on_ack(self, ack, sack, now):
         result = AckResult()
+
         if ack < self.send_base or ack > self.next_seq:
             return result
 
@@ -91,8 +89,8 @@ class SelectiveRepeatSender:
             end = min(end, self.next_seq)
             if start < end:
                 acked_ranges.append((start, end))
-        acked_ranges.sort()
 
+        acked_ranges.sort()
         remaining = {}
         rtt_sample = None
         prev_base = self.send_base
@@ -108,13 +106,17 @@ class SelectiveRepeatSender:
                 if start >= right:
                     break
                 if start > left:
-                    unacked_parts.append((left, min(start, right)))
+                    unacked_parts.append((left, start))
                 left = min(end, right)
                 if left == right:
                     break
+
             if left < right:
                 unacked_parts.append((left, right))
-            unacked_bytes = sum(end - start for start, end in unacked_parts)
+
+            unacked_bytes = 0
+            for start, end in unacked_parts:
+                unacked_bytes += end - start
             new_acked_bytes = len(record["data"]) - unacked_bytes
             result.acked_bytes += new_acked_bytes
 
@@ -137,14 +139,19 @@ class SelectiveRepeatSender:
         self.unacked = remaining
         self.send_base = ack
 
-        result.is_dup = (bool(self.unacked) and ack == prev_base and result.acked_bytes == 0)
+        result.is_dup = bool(self.unacked) and ack == prev_base
         if result.is_dup:
-            self.dup_acks = self.dup_acks + 1
+            self.dup_acks += 1
         else:
             self.dup_acks = 0
-        result.triple_dup = self.dup_acks == 3
-        result.rtt_sample = rtt_sample
 
+        result.triple_dup = self.dup_acks == 3
+        if result.triple_dup:
+            min_seq = min(self.unacked)
+            if self.unacked[min_seq]["retries"] < self.max_retries:
+                self.unacked[min_seq]["due"] = True
+
+        result.rtt_sample = rtt_sample
         if rtt_sample is not None:
             self.rtt.update(rtt_sample)
 
@@ -158,17 +165,22 @@ class SelectiveRepeatSender:
             if record["retries"] >= self.max_retries:
                 raise TimeoutError(f"segment {seq} exceeded retry limit")
             record["due"] = True
+            record["backoff"] += 1
             expired = True
         return LOSS_TIMEOUT if expired else None
 
     def next_timeout(self):
-        deadlines = [
-            record["deadline"] for record in self.unacked.values() if not record["due"]
-        ]
+        deadlines = []
+        for record in self.unacked.values():
+            if not record["due"]:
+                deadlines.append(record["deadline"])
         return min(deadlines) if deadlines else None
 
     def bytes_in_flight(self):
-        return sum(len(record["data"]) for record in self.unacked.values())
+        total_bytes = 0
+        for record in self.unacked.values():
+            total_bytes += len(record["data"])
+        return total_bytes
 
 
 class SelectiveRepeatReceiver:
@@ -190,23 +202,23 @@ class SelectiveRepeatReceiver:
         if start >= end:
             return
 
-        left = start
+        curr = start
         new_chunks = []
 
         for saved_start, saved_data in sorted(self.out_of_order.items()):
             saved_end = saved_start + len(saved_data)
-            if saved_end <= left:
+            if saved_end <= curr:
                 continue
             if saved_start >= end:
                 break
-            if saved_start > left:
-                new_chunks.append((left, bytes(data[left - seq : saved_start - seq])))
-            left = max(left, saved_end)
-            if left >= end:
+            if saved_start > curr:
+                new_chunks.append((curr, bytes(data[curr - seq : saved_start - seq])))
+            curr = max(curr, saved_end)
+            if curr >= end:
                 break
 
-        if left < end:
-            new_chunks.append((left, bytes(data[left - seq : end - seq])))
+        if curr < end:
+            new_chunks.append((curr, bytes(data[curr - seq : end - seq])))
 
         for pos, chunk in new_chunks:
             self.out_of_order[pos] = chunk
@@ -238,7 +250,5 @@ class SelectiveRepeatReceiver:
         return blocks[:MAX_SACK_BLOCKS]
 
     def rwnd(self):
-        buffered = len(self.ready) + sum(
-            len(data) for data in self.out_of_order.values()
-        )
+        buffered = len(self.ready) + sum(len(data) for data in self.out_of_order.values())
         return self.capacity - buffered
