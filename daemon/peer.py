@@ -29,18 +29,17 @@ class Deframer:
 
     def feed(self, data):
         self.buffer.extend(data)
-        messages = []
+        frames = []
         while len(self.buffer) >= LENGTH.size:
             (size,) = LENGTH.unpack_from(self.buffer)
-            if size > MAX_FRAME:
-                raise ValueError("frame too large")
+            if size == 0 or size > MAX_FRAME:
+                raise ValueError("invalid frame size")
             end = LENGTH.size + size
             if len(self.buffer) < end:
                 break
-            body = bytes(self.buffer[LENGTH.size:end])
+            frames.append(bytes(self.buffer[LENGTH.size:end]))
             del self.buffer[:end]
-            messages.append(json.loads(body))
-        return messages
+        return frames
 
 
 def check_text(text):
@@ -92,8 +91,8 @@ class Peer:
                 data = connection.recv(STREAM_ID, timeout=POLL_SECONDS)
                 if not data:
                     continue
-                for message in deframer.feed(data):
-                    self.receive(message, addr)
+                for body in deframer.feed(data):
+                    self.receive(json.loads(body), addr)
         except (ValueError, ConnectionError):
             pass
 
