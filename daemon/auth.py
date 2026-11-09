@@ -127,6 +127,12 @@ def unauthorized(body=b"401 Unauthorized"):
     return (401, {"WWW-Authenticate": CHALLENGE}, body)
 
 
+def login_failed(headers):
+    if "application/json" in headers.get("content-type", ""):
+        return unauthorized(INVALID_LOGIN_PAGE)
+    return (401, {"Content-Type": "text/html"}, INVALID_LOGIN_PAGE)
+
+
 def login_required(handler):
     def wrapper(headers, body):
         if headers.get("x-user") is None:

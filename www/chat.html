@@ -1,0 +1,45 @@
+
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>StreapRous Chat</title>
+<link rel="stylesheet" href="/css/chat.css">
+</head>
+<body>
+<header>
+	<h1>StreapRous Chat</h1>
+	<span id="port"></span>
+	<span id="me"></span>
+	<button id="logout">Logout</button>
+</header>
+<main>
+	<aside>
+		<h2>Active peers</h2>
+		<ul id="users"></ul>
+		<h2>Channels</h2>
+		<ul id="channels"></ul>
+		<form id="join">
+			<input type="text" id="channel-name" placeholder="channel name" maxlength="32" required>
+			<button class="primary">Join</button>
+		</form>
+		<h2>Send file</h2>
+		<input type="text" id="file" placeholder="file name in your share folder">
+		<button class="primary" id="share" disabled>Send file</button>
+		<div class="bar"><div id="bar"></div></div>
+		<small id="fstatus">No file sent yet</small>
+	</aside>
+	<section class="chat">
+		<h2 id="title">Select or create a channel</h2>
+		<div id="messages"><div class="empty">No channel is open</div></div>
+		<div id="status"></div>
+		<form id="compose">
+			<input type="text" id="text" placeholder="Type a message" maxlength="2000" autocomplete="off" disabled>
+			<button class="primary" id="send" disabled>Send</button>
+		</form>
+	</section>
+</main>
+<script src="/js/chat.js"></script>
+</body>
+</html>
