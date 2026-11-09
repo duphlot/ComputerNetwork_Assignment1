@@ -1,4 +1,6 @@
 import json
+import os
+import re
 import struct
 import threading
 import time
@@ -8,13 +10,26 @@ from streaprous_socket import streaprous_udp_connection as udp
 
 from . import chat
 from .chat import ChatError, parse_address, parse_json, valid_channel
+from .file_transfer import (
+    ERROR, META, OK, FileReceiver, count_chunks, file_to_frames,
+    make_json_frame,
+)
+from .response import BASE_DIR
 
 STREAM_ID = 1
+FILE_STREAM = 2
 LENGTH = struct.Struct("!I")
 MAX_FRAME = 65536
+MAX_FILE = 100 * 1024 * 1024
+FLUSH_EVERY = 16
+FLUSH_WAIT = 30
+REPLY_WAIT = 60
+NAME_WAIT = 30
 POLL_SECONDS = 1
+SHARE_DIR = os.path.join(BASE_DIR, "share")
+DOWNLOAD_DIR = os.path.join(BASE_DIR, "downloads")
 
-node = None
+nodes = {}
 node_lock = threading.Lock()
 
 
@@ -29,18 +44,17 @@ class Deframer:
 
     def feed(self, data):
         self.buffer.extend(data)
-        messages = []
+        frames = []
         while len(self.buffer) >= LENGTH.size:
             (size,) = LENGTH.unpack_from(self.buffer)
-            if size > MAX_FRAME:
-                raise ValueError("frame too large")
+            if size == 0 or size > MAX_FRAME:
+                raise ValueError("invalid frame size")
             end = LENGTH.size + size
             if len(self.buffer) < end:
                 break
-            body = bytes(self.buffer[LENGTH.size:end])
+            frames.append(bytes(self.buffer[LENGTH.size:end]))
             del self.buffer[:end]
-            messages.append(json.loads(body))
-        return messages
+        return frames
 
 
 def check_text(text):
@@ -63,6 +77,10 @@ class Peer:
         self.known = {}
         self.history = []
         self.cursors = {}
+        self.names = {}
+        self.transfers = {}
+        self.gates = {}
+        self.next_file = 0
         self.running = True
         self.thread = threading.Thread(target=self.accept_loop, daemon=True)
         self.thread.start()
@@ -84,6 +102,9 @@ class Peer:
             threading.Thread(
                 target=self.read_peer, args=(connection, addr), daemon=True
             ).start()
+            threading.Thread(
+                target=self.read_file, args=(connection, addr), daemon=True
+            ).start()
 
     def read_peer(self, connection, addr):
         deframer = Deframer()
@@ -92,8 +113,8 @@ class Peer:
                 data = connection.recv(STREAM_ID, timeout=POLL_SECONDS)
                 if not data:
                     continue
-                for message in deframer.feed(data):
-                    self.receive(message, addr)
+                for body in deframer.feed(data):
+                    self.receive(json.loads(body), addr)
         except (ValueError, ConnectionError):
             pass
 
@@ -107,6 +128,7 @@ class Peer:
                 chat.check_port(message["port"])
                 with self.lock:
                     self.known[sender] = (addr[0], message["port"])
+                    self.names[addr] = sender
                 return
             text = check_text(message["text"])
             channel = None
@@ -148,12 +170,14 @@ class Peer:
             return False
         return True
 
-    def connect(self, ip, port):
+    def connect(self, ip, port, name=None):
         hello = {"type": "hello", "from": self.username, "port": self.port}
         if not self.deliver(ip, port, hello):
             raise ChatError(502, "could not reach peer")
         with self.lock:
             self.connected[(ip, port)] = time.time()
+            if name:
+                self.known[name] = (ip, port)
 
     def send_direct(self, ip, port, text):
         with self.lock:
@@ -172,12 +196,17 @@ class Peer:
                     return name
         return "{}:{}".format(ip, port)
 
-    def broadcast(self, text):
+    def broadcast(self, text, channel=None):
         with self.lock:
             targets = list(self.connected)
         message = {"type": "direct", "from": self.username, "text": text}
+        if channel:
+            message = {"type": "channel", "from": self.username,
+                       "channel": channel, "text": text}
         sent = sum(self.deliver(ip, port, message) for ip, port in targets)
-        if targets:
+        if channel:
+            self.record("channel", None, self.username, channel, text, False)
+        elif targets:
             self.record("direct", "*", self.username, None, text, False)
         return {"sent": sent, "total": len(targets)}
 
@@ -190,6 +219,105 @@ class Peer:
         )
         self.record("channel", None, self.username, channel, text, False)
         return {"sent": sent, "total": len(targets)}
+
+    def send_file(self, ip, port, name):
+        with self.lock:
+            if (ip, port) not in self.connected:
+                raise ChatError(409, "connect to the peer first")
+        folder = os.path.join(SHARE_DIR, self.username)
+        os.makedirs(folder, exist_ok=True)
+        folder = os.path.realpath(folder)
+        path = os.path.realpath(os.path.join(folder, name))
+        if os.path.dirname(path) != folder or not os.path.isfile(path):
+            raise ChatError(404, "file not found in your share folder")
+        size = os.path.getsize(path)
+        if size > MAX_FILE:
+            raise ChatError(413, "file too large")
+        peer = self.name_of(ip, port)
+        with self.lock:
+            self.next_file += 1
+            tid = self.next_file
+            entry = {
+                "id": tid, "name": name, "peer": peer, "size": size,
+                "done": 0, "total": count_chunks(size),
+                "state": "sending", "reason": None,
+            }
+            self.transfers[tid] = entry
+            gate = self.gates.setdefault((ip, port), threading.Lock())
+
+        def run():
+            with gate:
+                try:
+                    link = self.link(ip, port)
+                    for count, data in enumerate(file_to_frames(path, tid)):
+                        link.send(FILE_STREAM, data)
+                        entry["done"] = min(count, entry["total"])
+                        if count % FLUSH_EVERY == FLUSH_EVERY - 1:
+                            if not link.flush(FLUSH_WAIT):
+                                raise ConnectionError("peer not responding")
+                    deframer = Deframer()
+                    end = time.monotonic() + REPLY_WAIT
+                    while entry["state"] == "sending":
+                        if time.monotonic() > end:
+                            raise ConnectionError("no reply from peer")
+                        data = link.recv(FILE_STREAM, timeout=POLL_SECONDS)
+                        for body in deframer.feed(data):
+                            info = json.loads(body[1:])
+                            if info.get("id") == tid:
+                                ok = body[0] == OK
+                                entry["state"] = "done" if ok else "failed"
+                                entry["reason"] = info.get("reason")
+                except (ConnectionError, OSError, ValueError) as error:
+                    entry["state"] = "failed"
+                    entry["reason"] = str(error) or "error"
+
+        threading.Thread(target=run, daemon=True).start()
+        return dict(entry)
+
+    def read_file(self, connection, addr):
+        deframer = Deframer()
+        receiver = None
+        names = {}
+        try:
+            while self.running:
+                data = connection.recv(FILE_STREAM, timeout=POLL_SECONDS)
+                for body in deframer.feed(data):
+                    if receiver is None:
+                        sender = None
+                        for _ in range(NAME_WAIT):
+                            sender = self.names.get(addr)
+                            if sender:
+                                break
+                            time.sleep(0.1)
+                        sender = sender or "{}_{}".format(*addr)
+                        label = re.sub(r"[^A-Za-z0-9_.-]", "_", sender)
+                        folder = os.path.join(
+                            DOWNLOAD_DIR, self.username,
+                            label.lstrip(".") or "peer",
+                        )
+                        os.makedirs(folder, exist_ok=True)
+                        receiver = FileReceiver(folder)
+                    try:
+                        if body[0] == META:
+                            info = json.loads(body[1:])
+                            names[info["id"]] = os.path.basename(info["name"])
+                        reply = receiver.handle(body[0], body[1:])
+                    except (ValueError, KeyError, TypeError, OSError,
+                            struct.error):
+                        reply = make_json_frame(ERROR, {"reason": "bad frame"})
+                    if reply is None:
+                        continue
+                    connection.send(FILE_STREAM, reply)
+                    if reply[4] == OK:
+                        fid = json.loads(reply[5:])["id"]
+                        text = "sent you the file " + names.get(fid, "")
+                        self.record("direct", sender, sender, None, text, True)
+        except (ValueError, ConnectionError):
+            pass
+
+    def file_status(self):
+        with self.lock:
+            return {"transfers": [dict(t) for t in self.transfers.values()]}
 
     def flush(self, timeout=None):
         with self.lock:
@@ -232,31 +360,31 @@ class Peer:
 
 
 def require(user):
-    if node is None:
+    owner = nodes.get(user)
+    if owner is None:
         raise ChatError(409, "start-peer first")
-    if node.username != user:
-        raise ChatError(403, "this peer belongs to another user")
-    return node
+    return owner
 
 
 def start(user, body):
-    global node
     payload = parse_json(body or "{}")
     port = payload.get("port", 0)
     if port:
         chat.check_port(port)
     with node_lock:
-        if node is None:
-            node = Peer(user, port=port)
-        elif node.username != user:
-            raise ChatError(409, "peer already started by another user")
-        return {"username": user, "port": node.port}
+        if user not in nodes:
+            nodes[user] = Peer(user, port=port)
+        return {"username": user, "port": nodes[user].port}
 
 
 def connect(user, body):
     owner = require(user)
-    ip, port = parse_address(parse_json(body))
-    owner.connect(ip, port)
+    payload = parse_json(body)
+    ip, port = parse_address(payload)
+    name = payload.get("username")
+    if name is not None and not isinstance(name, str):
+        raise ChatError(400, "username must be a string")
+    owner.connect(ip, port, name)
     return {"connected": "{}:{}".format(ip, port)}
 
 
@@ -269,7 +397,11 @@ def send_direct(user, body):
 
 def broadcast(user, body):
     owner = require(user)
-    return owner.broadcast(check_text(parse_json(body).get("text")))
+    payload = parse_json(body)
+    channel = payload.get("channel")
+    if channel is not None:
+        channel = valid_channel(channel)
+    return owner.broadcast(check_text(payload.get("text")), channel)
 
 
 def parse_members(members):
@@ -320,3 +452,17 @@ def read_messages(user, query):
 
 def notifications(user):
     return require(user).notifications()
+
+
+def send_file(user, body):
+    owner = require(user)
+    payload = parse_json(body)
+    ip, port = parse_address(payload)
+    name = payload.get("name")
+    if not isinstance(name, str) or not name:
+        raise ChatError(400, "name is required")
+    return owner.send_file(ip, port, name)
+
+
+def file_status(user):
+    return require(user).file_status()

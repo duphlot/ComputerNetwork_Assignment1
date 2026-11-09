@@ -3,7 +3,7 @@ import socket
 import threading
 import time
 
-from .streaprous_congestion import create_controller
+from .streaprous_congestion import Reno
 from .streaprous_flow_control import Window
 from .streaprous_packet import (
     FLAG_ACK,
@@ -31,9 +31,8 @@ class Stream:
 
 
 class Connection:
-    def __init__(self, local_addr=None, peer_addr=None, congestion="reno",
-                 link=None, capacity=65536, tick=0.05, sock=None,
-                 on_close=None):
+    def __init__(self, local_addr=None, peer_addr=None, link=None,
+                 capacity=65536, tick=0.05, sock=None, on_close=None):
         self.owns_socket = sock is None
         if sock is None:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -43,7 +42,7 @@ class Connection:
         self.local_addr = self.sock.getsockname()
         self.on_close = on_close
         self.peer_addr = peer_addr
-        self.congestion = create_controller(congestion)
+        self.congestion = Reno()
         self.link = link
         self.capacity = capacity
         self.tick = tick
@@ -262,13 +261,11 @@ class Connection:
 
 
 class Listener:
-    def __init__(self, host, port, congestion="reno", capacity=65536,
-                 link=None, tick=0.05):
+    def __init__(self, host, port, capacity=65536, link=None, tick=0.05):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind((host, port))
         self.sock.settimeout(tick)
         self.local_addr = self.sock.getsockname()
-        self.congestion = congestion
         self.capacity = capacity
         self.link = link
         self.tick = tick
@@ -323,9 +320,8 @@ class Listener:
             except ValueError:
                 return None
             connection = Connection(
-                peer_addr=addr, congestion=self.congestion,
-                link=self.link, capacity=self.capacity, tick=self.tick,
-                sock=self.sock, on_close=self.drop,
+                peer_addr=addr, link=self.link, capacity=self.capacity,
+                tick=self.tick, sock=self.sock, on_close=self.drop,
             )
             self.connections[addr] = connection
         self.backlog.put((connection, addr))

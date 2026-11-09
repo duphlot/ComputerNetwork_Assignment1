@@ -88,7 +88,7 @@ async def hello(headers, body):
 def login_user(headers, body):
     username, password = auth.read_credentials(headers, body)
     if not auth.verify_user(username, password):
-        return auth.unauthorized(auth.INVALID_LOGIN_PAGE)
+        return auth.login_failed(headers)
     token = auth.create_session(
         username, headers.get("x-peer-ip"), headers.get("x-peer-port")
     )
@@ -100,6 +100,10 @@ def logout_user(headers, body):
     auth.destroy_session(headers.get("x-session"))
     cookie = auth.session_cookie("", 0)
     return auth.redirect("/login.html", {"Set-Cookie": cookie})
+
+@app.route('/me', methods=['GET'])
+def me(headers, body):
+    return {"username": headers.get("x-user")}
 
 @app.route('/online', methods=['GET'])
 def online_users(headers, body):
@@ -208,6 +212,16 @@ def peer_messages(headers, body):
 @auth.login_required
 def peer_notifications(headers, body):
     return chat.handle(peer.notifications, headers["x-user"])
+
+@app.route('/send-file', methods=['POST'])
+@auth.login_required
+def send_file(headers, body):
+    return chat.handle(peer.send_file, headers["x-user"], body)
+
+@app.route('/file-status', methods=['GET'])
+@auth.login_required
+def file_status(headers, body):
+    return chat.handle(peer.file_status, headers["x-user"])
 
 def create_sampleapp(ip, port):
     # Prepare and launch the RESTful application

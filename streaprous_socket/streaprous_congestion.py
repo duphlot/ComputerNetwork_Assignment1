@@ -3,41 +3,27 @@ from .streaprous_packet import MSS
 INITIAL_WINDOW = 10 * MSS
 
 
-class Fixed:
-    def __init__(self, initial_window=INITIAL_WINDOW):
-        self.window = initial_window
-
-    def cwnd(self):
-        return self.window
-
-    def on_sent(self, size, now):
-        pass
-
-    def on_ack(self, acked_bytes, rtt, now):
-        pass
-
-    def on_dup_ack(self, now):
-        pass
-
-    def on_loss(self, kind, now):
-        pass
-
-
-class Reno(Fixed):
+class Reno:
     SLOW_START = "SLOW_START"
     CONGESTION_AVOIDANCE = "CONGESTION_AVOIDANCE"
     FAST_RECOVERY = "FAST_RECOVERY"
 
     def __init__(self, initial_window=INITIAL_WINDOW , ssthresh = 64 * 1024):
         # cwnd = 1 MSS, ssthresh = 64 KB
-        super().__init__(initial_window=float(initial_window))
+        self.window = float(initial_window)
         self.ssthresh = float(ssthresh)
         self.dup_ack_count = 0
         self.state = self.SLOW_START
 
+    def cwnd(self):
+        return int(self.window)
+
+    def on_sent(self, size, now):
+        pass
+
     def on_ack(self, acked_bytes, rtt, now):
         """solve the event of receiving an ACK."""
-        self.dup_ack_count = 0 #reset dup_ack = 0 
+        self.dup_ack_count = 0 #reset dup_ack = 0
 
         if self.state == self.SLOW_START:
             self.window += MSS
@@ -65,28 +51,8 @@ class Reno(Fixed):
 
     def on_loss(self, kind, now):
         """solve the event of packet loss (timeout)."""
-        
+
         self.ssthresh = max(self.window / 2.0, float(MSS))
         self.window = float(1 * MSS)
         self.dup_ack_count = 0
         self.state = self.SLOW_START
-
-
-
-class Cubic(Fixed):
-    pass
-
-
-class Bbr(Fixed):
-    pass
-
-
-CONTROLLERS = {
-    "reno": Reno,
-    "cubic": Cubic,
-    "bbr": Bbr,
-}
-
-
-def create_controller(name):
-    return CONTROLLERS[name]()
