@@ -129,7 +129,7 @@ class Connection:
         in_flight = sum(
             s.sender.bytes_in_flight() for s in self.streams.values()
         )
-        congestion_room = max(0, self.congestion.cwnd() - in_flight)
+        congestion_room = max(0, self.congestion.window - in_flight)
         flow_room = state.flow.allowed(state.sender.bytes_in_flight())
         resend = sum(
             len(record["data"])
@@ -138,7 +138,6 @@ class Connection:
         )
         window = min(congestion_room, flow_room) + resend
         for seq, data in state.sender.next_segments(window, now):
-            self.congestion.on_sent(len(data), now)
             self.transmit(Segment(stream_id, seq=seq, payload=data))
 
     def transmit(self, segment):
