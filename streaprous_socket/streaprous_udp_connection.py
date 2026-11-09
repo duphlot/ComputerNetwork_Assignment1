@@ -3,7 +3,7 @@ import socket
 import threading
 import time
 
-from .streaprous_congestion import create_controller
+from .streaprous_congestion import Reno
 from .streaprous_flow_control import Window
 from .streaprous_packet import (
     FLAG_ACK,
@@ -31,9 +31,8 @@ class Stream:
 
 
 class Connection:
-    def __init__(self, local_addr=None, peer_addr=None, congestion="reno",
-                 link=None, capacity=65536, tick=0.05, sock=None,
-                 on_close=None):
+    def __init__(self, local_addr=None, peer_addr=None, link=None,
+                 capacity=65536, tick=0.05, sock=None, on_close=None):
         self.owns_socket = sock is None
         if sock is None:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -43,7 +42,7 @@ class Connection:
         self.local_addr = self.sock.getsockname()
         self.on_close = on_close
         self.peer_addr = peer_addr
-        self.congestion = create_controller(congestion)
+        self.congestion = Reno()
         self.link = link
         self.capacity = capacity
         self.tick = tick
@@ -94,21 +93,6 @@ class Connection:
                         return b""
                 self.readable.wait(remaining)
 
-    def recv_exact(self, stream_id, size, timeout=None):
-        deadline = None if timeout is None else time.monotonic() + timeout
-        chunks = []
-        received = 0
-        while received < size:
-            remaining = None
-            if deadline is not None:
-                remaining = max(0, deadline - time.monotonic())
-            chunk = self.recv(stream_id, size - received, remaining)
-            if not chunk:
-                break
-            chunks.append(chunk)
-            received += len(chunk)
-        return b"".join(chunks)
-
     def flush(self, timeout=None):
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
@@ -138,32 +122,22 @@ class Connection:
         if state.error is not None:
             raise ConnectionError(str(state.error))
 
-    def in_flight(self):
-        return sum(
-            state.sender.bytes_in_flight() for state in self.streams.values()
-        )
-
-    def room(self, state):
-        congestion_room = max(
-            0, self.congestion.cwnd() - self.in_flight()
-        )
-        flow_room = state.flow.allowed(state.sender.bytes_in_flight())
-        return min(congestion_room, flow_room)
-
-    def resend_bytes(self, state):
-        return sum(
-            len(record["data"])
-            for record in state.sender.unacked.values()
-            if record["due"]
-        )
-
     def pump(self, stream_id, state):
         now = time.monotonic()
         if state.flow.rwnd == 0:
             return
-        window = self.room(state) + self.resend_bytes(state)
+        in_flight = sum(
+            s.sender.bytes_in_flight() for s in self.streams.values()
+        )
+        congestion_room = max(0, self.congestion.window - in_flight)
+        flow_room = state.flow.allowed(state.sender.bytes_in_flight())
+        resend = sum(
+            len(record["data"])
+            for record in state.sender.unacked.values()
+            if record["due"]
+        )
+        window = min(congestion_room, flow_room) + resend
         for seq, data in state.sender.next_segments(window, now):
-            self.congestion.on_sent(len(data), now)
             self.transmit(Segment(stream_id, seq=seq, payload=data))
 
     def transmit(self, segment):
@@ -262,13 +236,11 @@ class Connection:
 
 
 class Listener:
-    def __init__(self, host, port, congestion="reno", capacity=65536,
-                 link=None, tick=0.05):
+    def __init__(self, host, port, capacity=65536, link=None, tick=0.05):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind((host, port))
         self.sock.settimeout(tick)
         self.local_addr = self.sock.getsockname()
-        self.congestion = congestion
         self.capacity = capacity
         self.link = link
         self.tick = tick
@@ -323,9 +295,8 @@ class Listener:
             except ValueError:
                 return None
             connection = Connection(
-                peer_addr=addr, congestion=self.congestion,
-                link=self.link, capacity=self.capacity, tick=self.tick,
-                sock=self.sock, on_close=self.drop,
+                peer_addr=addr, link=self.link, capacity=self.capacity,
+                tick=self.tick, sock=self.sock, on_close=self.drop,
             )
             self.connections[addr] = connection
         self.backlog.put((connection, addr))

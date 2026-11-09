@@ -164,6 +164,8 @@ class Response():
                 base_dir = BASE_DIR+"static/"
             elif sub_type == 'html':
                 base_dir = BASE_DIR+"www/"
+            elif sub_type == 'javascript':
+                base_dir = BASE_DIR+"static/"
             else:
                 handle_text_other(sub_type)
         elif main_type == 'image':
@@ -313,6 +315,8 @@ class Response():
             base_dir = self.prepare_content_type(mime_type = 'text/html')
         elif mime_type == 'text/css':
             base_dir = self.prepare_content_type(mime_type = 'text/css')
+        elif mime_type == 'text/javascript':
+            base_dir = self.prepare_content_type(mime_type = 'text/javascript')
         elif mime_type == 'application/json' or mime_type == 'application/octet-stream':
             base_dir = self.prepare_content_type(mime_type = 'application/json')
             envelop_content = ""

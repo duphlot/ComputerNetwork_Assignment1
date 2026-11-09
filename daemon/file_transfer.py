@@ -83,16 +83,7 @@ class FileReceiver:
             size = info ["size"]
             
             path = os.path.join(self.folder, name)
-
-            base, ext = os.path.splitext(name)
-            i = 1
-            while True:
-                try:
-                    f = open(path, "xb")
-                    break
-                except FileExistsError:
-                    path = os.path.join(self.folder, f"{base}({i}){ext}")
-                    i += 1
+            f = open(path, "wb")
             
             self.files[file_id] = {
                 "file": f,
