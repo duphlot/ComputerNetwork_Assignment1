@@ -21,31 +21,6 @@ def make_frame(kind, body):
 def make_json_frame(kind, info):
     return make_frame(kind, json.dumps(info).encode())
 
-class Deframer:
-    def __init__(self):
-        self.buf = b""
-
-    def feed(self, data):
-        self.buf += data
-        frame = []
-        
-        while len(self.buf) >= 4:
-            size = struct.unpack("!I", self.buf[:4])[0]
-            
-            if size == 0 or size > MAX_FRAME:
-                raise ValueError ("Invalid frame size")
-            
-            if len(self.buf) < 4 + size:
-                break
-            
-            kind = self.buf[4]
-            body = self.buf[5:4 + size]
-            
-            frame.append((kind,body))
-            self.buf = self.buf [4 + size:]
-            
-        return frame
-
 def count_chunks(size):
    if size == 0:
        return 0
