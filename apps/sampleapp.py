@@ -28,6 +28,7 @@ from   daemon import StreapRous
 from   daemon import auth
 from   daemon import chat
 from   daemon import peer
+from   daemon import uplink
 
 app = StreapRous()
 
@@ -86,17 +87,33 @@ async def hello(headers, body):
 
 @app.route('/login', methods=['POST'])
 def login_user(headers, body):
-    username, password = auth.read_credentials(headers, body)
-    if not auth.verify_user(username, password):
-        return auth.login_failed(headers)
-    token = auth.create_session(
-        username, headers.get("x-peer-ip"), headers.get("x-peer-port")
-    )
-    cookie = auth.session_cookie(token, 3600)
+    # username, password = auth.read_credentials(headers, body)
+    # if not auth.verify_user(username, password):
+    #     return auth.login_failed(headers)
+    # token = auth.create_session(
+    #     username, headers.get("x-peer-ip"), headers.get("x-peer-port")
+    # )
+    # cookie = auth.session_cookie(token, 3600)
+    # return auth.redirect("/index.html", {"Set-Cookie": cookie})
+    status, kind, data = uplink.ask("POST", "/login", headers, body)
+    token = kind.pop("Set-Cookie", "").split(";")[0].partition("=")[2]
+    if status != 303 or not token:
+        return status, kind, data
+    username, _ = auth.read_credentials(headers, body)
+    with uplink.lock:
+        uplink.tokens[username] = token
+    local = auth.create_session(username)
+    cookie = auth.session_cookie(local, 3600)
     return auth.redirect("/index.html", {"Set-Cookie": cookie})
 
 @app.route('/logout', methods=['POST'])
 def logout_user(headers, body):
+    # auth.destroy_session(headers.get("x-session"))
+    # cookie = auth.session_cookie("", 0)
+    # return auth.redirect("/login.html", {"Set-Cookie": cookie})
+    uplink.ask("POST", "/logout", headers)
+    with uplink.lock:
+        uplink.tokens.pop(headers.get("x-user"), None)
     auth.destroy_session(headers.get("x-session"))
     cookie = auth.session_cookie("", 0)
     return auth.redirect("/login.html", {"Set-Cookie": cookie})
@@ -119,29 +136,34 @@ def online_users(headers, body):
 @app.route('/submit-info', methods=['POST'])
 @auth.login_required
 def submit_info(headers, body):
-    return chat.handle(
-        chat.submit_info, headers["x-user"], body, headers.get("x-peer-ip")
-    )
+    # return chat.handle(
+    #     chat.submit_info, headers["x-user"], body, headers.get("x-peer-ip")
+    # )
+    return uplink.ask("POST", "/submit-info", headers, body)
 
 @app.route('/add-list', methods=['POST'])
 @auth.login_required
 def add_list(headers, body):
-    return chat.handle(chat.add_to_list, headers["x-user"])
+    # return chat.handle(chat.add_to_list, headers["x-user"])
+    return uplink.ask("POST", "/add-list", headers, body)
 
 @app.route('/get-list', methods=['GET'])
 @auth.login_required
 def get_list(headers, body):
-    return chat.handle(chat.get_list)
+    # return chat.handle(chat.get_list)
+    return uplink.ask("GET", "/get-list", headers, body)
 
 @app.route('/channels', methods=['GET'])
 @auth.login_required
 def channels(headers, body):
-    return chat.handle(chat.list_channels, headers["x-user"])
+    # return chat.handle(chat.list_channels, headers["x-user"])
+    return uplink.ask("GET", "/channels", headers, body)
 
 @app.route('/join-channel', methods=['POST'])
 @auth.login_required
 def join_channel(headers, body):
-    return chat.handle(chat.join_channel, headers["x-user"], body)
+    # return chat.handle(chat.join_channel, headers["x-user"], body)
+    return uplink.ask("POST", "/join-channel", headers, body)
 
 @app.route('/send-message', methods=['POST'])
 @auth.login_required
@@ -163,14 +185,16 @@ def notifications(headers, body):
 @app.route('/remove-list', methods=['POST'])
 @auth.login_required
 def remove_list(headers, body):
-    return chat.handle(chat.remove_from_list, headers["x-user"])
+    # return chat.handle(chat.remove_from_list, headers["x-user"])
+    return uplink.ask("POST", "/remove-list", headers, body)
 
 @app.route('/channel-members', methods=['GET'])
 @auth.login_required
 def channel_members(headers, body):
-    return chat.handle(
-        chat.channel_members, headers["x-user"], headers.get("x-query")
-    )
+    # return chat.handle(
+    #     chat.channel_members, headers["x-user"], headers.get("x-query")
+    # )
+    return uplink.ask("GET", "/channel-members", headers, body)
 
 @app.route('/ping', methods=['GET'])
 def ping(headers, body):
@@ -233,7 +257,9 @@ def download_file(headers, body):
 def file_status(headers, body):
     return chat.handle(peer.file_status, headers["x-user"])
 
-def create_sampleapp(ip, port):
+def create_sampleapp(ip, port, tracker="127.0.0.1:8000"):
+    host, _, tracker_port = tracker.rpartition(":")
+    uplink.address = (host, int(tracker_port))
     # Prepare and launch the RESTful application
     app.prepare_address(ip, port)
     app.run()
