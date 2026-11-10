@@ -205,7 +205,8 @@ class HttpAdapter:
         # Send response using streaprous raw connection
         response = response if isinstance(response, bytes) else response.encode("utf-8")
         print(f"[HttpAdapter] HTTP Response ({len(response)} bytes): {response[:200]}")
-        run_conn_send(raw_socket, conn_info, response)
+        for start in range(0, len(response), 1400):
+            run_conn_send(raw_socket, conn_info, response[start:start + 1400])
         
         # Wait longer to ensure response is transmitted, client processes it, and sends ACK
         import time

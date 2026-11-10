@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import re
@@ -11,7 +12,7 @@ from streaprous_socket import streaprous_udp_connection as udp
 from . import chat
 from .chat import ChatError, parse_address, parse_json, valid_channel
 from .file_transfer import (
-    ERROR, META, OK, FileReceiver, count_chunks, file_to_frames,
+    ERROR, OK, FileReceiver, count_chunks, file_to_frames,
     make_json_frame,
 )
 from .response import BASE_DIR
@@ -21,6 +22,7 @@ FILE_STREAM = 2
 LENGTH = struct.Struct("!I")
 MAX_FRAME = 65536
 MAX_FILE = 100 * 1024 * 1024
+MAX_UPLOAD = 2 * 1024 * 1024
 FLUSH_EVERY = 16
 FLUSH_WAIT = 30
 REPLY_WAIT = 60
@@ -136,11 +138,16 @@ class Peer:
                 channel = valid_channel(message["channel"])
             elif kind != "direct":
                 return
-            self.record(kind, sender, sender, channel, text, True)
+            file = message.get("file")
+            if isinstance(file, str):
+                file = os.path.basename(file)
+            else:
+                file = None
+            self.record(kind, sender, sender, channel, text, True, file)
         except (KeyError, TypeError, ValueError, ChatError):
             return
 
-    def record(self, kind, peer, sender, channel, text, incoming):
+    def record(self, kind, peer, sender, channel, text, incoming, file=None):
         with self.lock:
             entry = {
                 "id": len(self.history) + 1,
@@ -150,6 +157,7 @@ class Peer:
                 "channel": channel,
                 "text": text,
                 "incoming": incoming,
+                "file": file,
                 "at": time.time(),
             }
             self.history.append(entry)
@@ -220,7 +228,7 @@ class Peer:
         self.record("channel", None, self.username, channel, text, False)
         return {"sent": sent, "total": len(targets)}
 
-    def send_file(self, ip, port, name):
+    def send_file(self, ip, port, name, channel=None, own=True):
         with self.lock:
             if (ip, port) not in self.connected:
                 raise ChatError(409, "connect to the peer first")
@@ -267,6 +275,21 @@ class Peer:
                                 ok = body[0] == OK
                                 entry["state"] = "done" if ok else "failed"
                                 entry["reason"] = info.get("reason")
+                                if ok:
+                                    notice = "sent the file " + name
+                                    message = {
+                                        "type": "channel" if channel else "direct",
+                                        "from": self.username, "text": notice,
+                                        "file": name, "channel": channel,
+                                    }
+                                    self.deliver(ip, port, message)
+                                    if own:
+                                        self.record(
+                                            message["type"],
+                                            None if channel else peer,
+                                            self.username, channel, notice,
+                                            False, name,
+                                        )
                 except (ConnectionError, OSError, ValueError) as error:
                     entry["state"] = "failed"
                     entry["reason"] = str(error) or "error"
@@ -277,7 +300,6 @@ class Peer:
     def read_file(self, connection, addr):
         deframer = Deframer()
         receiver = None
-        names = {}
         try:
             while self.running:
                 data = connection.recv(FILE_STREAM, timeout=POLL_SECONDS)
@@ -290,17 +312,12 @@ class Peer:
                                 break
                             time.sleep(0.1)
                         sender = sender or "{}_{}".format(*addr)
-                        label = re.sub(r"[^A-Za-z0-9_.-]", "_", sender)
                         folder = os.path.join(
-                            DOWNLOAD_DIR, self.username,
-                            label.lstrip(".") or "peer",
+                            DOWNLOAD_DIR, self.username, folder_name(sender)
                         )
                         os.makedirs(folder, exist_ok=True)
                         receiver = FileReceiver(folder)
                     try:
-                        if body[0] == META:
-                            info = json.loads(body[1:])
-                            names[info["id"]] = os.path.basename(info["name"])
                         reply = receiver.handle(body[0], body[1:])
                     except (ValueError, KeyError, TypeError, OSError,
                             struct.error):
@@ -308,10 +325,6 @@ class Peer:
                     if reply is None:
                         continue
                     connection.send(FILE_STREAM, reply)
-                    if reply[4] == OK:
-                        fid = json.loads(reply[5:])["id"]
-                        text = "sent you the file " + names.get(fid, "")
-                        self.record("direct", sender, sender, None, text, True)
         except (ValueError, ConnectionError):
             pass
 
@@ -461,7 +474,53 @@ def send_file(user, body):
     name = payload.get("name")
     if not isinstance(name, str) or not name:
         raise ChatError(400, "name is required")
-    return owner.send_file(ip, port, name)
+    channel = payload.get("channel")
+    if channel is not None:
+        channel = valid_channel(channel)
+    return owner.send_file(ip, port, name, channel, payload.get("own") is not False)
+
+
+def upload_file(user, body):
+    require(user)
+    payload = parse_json(body)
+    name = os.path.basename(str(payload.get("name", "")))
+    try:
+        data = base64.b64decode(payload.get("data", ""), validate=True)
+    except ValueError:
+        raise ChatError(400, "invalid file data")
+    if not name or name.startswith("."):
+        raise ChatError(400, "invalid file name")
+    if len(data) > MAX_UPLOAD:
+        raise ChatError(413, "file too large")
+    folder = os.path.join(SHARE_DIR, user)
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, name), "wb") as handle:
+        handle.write(data)
+    return {"name": name, "size": len(data)}
+
+
+def folder_name(name):
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", name).lstrip(".") or "peer"
+
+
+def download_file(user, query):
+    require(user)
+    values = parse_qs(query or "")
+    sender = values.get("from", [""])[0]
+    name = os.path.basename(values.get("name", [""])[0])
+    folder = os.path.realpath(
+        os.path.join(DOWNLOAD_DIR, user, folder_name(sender))
+    )
+    path = os.path.join(folder, name)
+    if not name or not os.path.isfile(path):
+        raise ChatError(404, "file not found")
+    with open(path, "rb") as handle:
+        data = handle.read()
+    headers = {
+        "Content-Type": "application/octet-stream",
+        "Content-Disposition": 'attachment; filename="{}"'.format(name),
+    }
+    return (200, headers, data)
 
 
 def file_status(user):

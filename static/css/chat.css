@@ -143,17 +143,9 @@ li small {
 	flex: 1;
 }
 
-#file {
-	width: 100%;
-	margin-bottom: 6px;
-	padding: 6px;
-	border: 1px solid var(--line);
-	border-radius: 6px;
-	font: inherit;
-}
-
-#share {
-	width: 100%;
+.msg a {
+	display: block;
+	margin-top: 4px;
 }
 
 .bar {

@@ -91,6 +91,12 @@ function messageItem(message) {
 	const text = document.createElement('p');
 	text.textContent = message.text;
 	div.append(sender, time, text);
+	if (message.file && message.incoming) {
+		const link = document.createElement('a');
+		link.href = '/download-file?from=' + encodeURIComponent(message.from) + '&name=' + encodeURIComponent(message.file);
+		link.textContent = 'Download ' + message.file;
+		div.append(link);
+	}
 	return div;
 }
 
@@ -166,7 +172,7 @@ async function openChat(kind, name) {
 	$('title').textContent = (kind === 'channel' ? '# ' : '@ ') + name;
 	$('text').disabled = false;
 	$('send').disabled = false;
-	$('share').disabled = false;
+	$('attach').disabled = false;
 	$('messages').replaceChildren();
 	await poll();
 	await refresh();
@@ -218,22 +224,40 @@ $('compose').onsubmit = async event => {
 	}
 };
 
-$('share').onclick = async () => {
-	const name = $('file').value.trim();
-	if (!name || !state.name) return;
+async function shareFile(file) {
+	if (!file || !state.name) return tell('Open a chat first');
 	try {
+		const data = await new Promise((done, reject) => {
+			const reader = new FileReader();
+			reader.onload = () => done(reader.result.split(',')[1]);
+			reader.onerror = reject;
+			reader.readAsDataURL(file);
+		});
+		const { name } = await post('/upload-file', { name: file.name, data });
 		let targets = [state.peers[state.name]];
 		if (state.kind === 'channel') {
 			const body = await api('/channel-members?channel=' + encodeURIComponent(state.name));
 			targets = body.members.filter(member => member.username !== state.me);
 		}
 		if (!targets[0]) throw new Error(state.name + ' is not online');
-		await Promise.all(targets.map(peer => post('/send-file', { ip: peer.ip, port: peer.port, name })));
+		const channel = state.kind === 'channel' ? state.name : undefined;
+		await Promise.all(targets.map((peer, index) => post('/send-file', { ip: peer.ip, port: peer.port, name, channel, own: index === 0 })));
 		state.busy = true;
 		tell('Sending ' + name + ' to ' + targets.length + ' peer(s) over UDP');
 	} catch (error) {
 		fail(error);
 	}
+}
+
+$('attach').onclick = () => $('file').click();
+$('file').onchange = () => {
+	shareFile($('file').files[0]);
+	$('file').value = '';
+};
+document.querySelector('.chat').ondragover = event => event.preventDefault();
+document.querySelector('.chat').ondrop = event => {
+	event.preventDefault();
+	shareFile(event.dataTransfer.files[0]);
 };
 
 $('logout').onclick = async () => {

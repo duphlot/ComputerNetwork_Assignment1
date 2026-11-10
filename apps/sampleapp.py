@@ -218,6 +218,16 @@ def peer_notifications(headers, body):
 def send_file(headers, body):
     return chat.handle(peer.send_file, headers["x-user"], body)
 
+@app.route('/upload-file', methods=['POST'])
+@auth.login_required
+def upload_file(headers, body):
+    return chat.handle(peer.upload_file, headers["x-user"], body)
+
+@app.route('/download-file', methods=['GET'])
+@auth.login_required
+def download_file(headers, body):
+    return chat.handle(peer.download_file, headers["x-user"], headers.get("x-query"))
+
 @app.route('/file-status', methods=['GET'])
 @auth.login_required
 def file_status(headers, body):

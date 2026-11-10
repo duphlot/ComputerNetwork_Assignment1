@@ -24,17 +24,16 @@
 			<input type="text" id="channel-name" placeholder="channel name" maxlength="32" required>
 			<button class="primary">Join</button>
 		</form>
-		<h2>Send file</h2>
-		<input type="text" id="file" placeholder="file name in your share folder">
-		<button class="primary" id="share" disabled>Send file</button>
-		<div class="bar"><div id="bar"></div></div>
-		<small id="fstatus">No file sent yet</small>
 	</aside>
 	<section class="chat">
 		<h2 id="title">Select or create a channel</h2>
 		<div id="messages"><div class="empty">No channel is open</div></div>
 		<div id="status"></div>
+		<div class="bar"><div id="bar"></div></div>
+		<small id="fstatus">Drop a file here to send it</small>
 		<form id="compose">
+			<button type="button" id="attach" disabled>Attach</button>
+			<input type="file" id="file" hidden>
 			<input type="text" id="text" placeholder="Type a message" maxlength="2000" autocomplete="off" disabled>
 			<button class="primary" id="send" disabled>Send</button>
 		</form>
