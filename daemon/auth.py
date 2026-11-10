@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -10,14 +11,12 @@ from urllib.parse import parse_qsl
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 USERS_FILE = os.path.join(ROOT_DIR, "db", "users.json")
 CHALLENGE = 'Basic realm="StreapRous", charset="UTF-8"'
-INVALID_LOGIN_PAGE = (
-    b"<html><body><h1>401 Unauthorized</h1>"
-    b"<p>Invalid username or password.</p>"
-    b'<a href="/login.html">Back to login</a></body></html>'
-)
+PAGES_DIR = os.path.join(ROOT_DIR, "www")
+USERNAME = re.compile(r"[A-Za-z0-9_]{3,32}")
 
 sessions = {}
 sessions_lock = threading.Lock()
+users_lock = threading.Lock()
 
 
 def hash_password(password, salt):
@@ -38,6 +37,37 @@ def load_users():
 
 
 users = load_users()
+
+
+def create_user(username, password):
+    if not USERNAME.fullmatch(username):
+        return 400, "Username must be 3 to 32 letters, digits or underscores."
+    if not 4 <= len(password) <= 128:
+        return 400, "Password must be 4 to 128 characters."
+    with users_lock:
+        if username in users:
+            return 409, "Username already taken."
+        salt = os.urandom(16)
+        users[username] = (salt, hash_password(password, salt))
+        raw = {
+            name: {"salt": pair[0].hex(), "hash": pair[1].hex()}
+            for name, pair in users.items()
+        }
+        os.makedirs(os.path.dirname(USERS_FILE), exist_ok=True)
+        with open(USERS_FILE + ".tmp", "w", encoding="utf-8") as handle:
+            json.dump(raw, handle)
+        os.replace(USERS_FILE + ".tmp", USERS_FILE)
+    return 200, "Account created."
+
+
+def page(name, **values):
+    with open(os.path.join(PAGES_DIR, name), "r", encoding="utf-8") as handle:
+        return handle.read().format(**values).encode("utf-8")
+
+
+def register_page(status, message):
+    name = "register_ok.html" if status == 200 else "register_error.html"
+    return status, {"Content-Type": "text/html"}, page(name, message=message)
 
 
 def verify_user(username, password):
@@ -129,8 +159,8 @@ def unauthorized(body=b"401 Unauthorized"):
 
 def login_failed(headers):
     if "application/json" in headers.get("content-type", ""):
-        return unauthorized(INVALID_LOGIN_PAGE)
-    return (401, {"Content-Type": "text/html"}, INVALID_LOGIN_PAGE)
+        return unauthorized(page("login_failed.html"))
+    return (401, {"Content-Type": "text/html"}, page("login_failed.html"))
 
 
 def login_required(handler):

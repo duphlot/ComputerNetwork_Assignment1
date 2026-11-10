@@ -243,7 +243,8 @@ class HttpAdapter:
         return user
 
     def guard(self, req, user):
-        if user is not None or req.hook or req.path == "/login.html":
+        open_pages = ("/login.html", "/register.html")
+        if user is not None or req.hook or req.path in open_pages:
             return None
         if not req.path.endswith(".html"):
             return None

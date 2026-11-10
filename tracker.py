@@ -23,6 +23,11 @@ def logout_user(headers, body):
     cookie = auth.session_cookie("", 0)
     return auth.redirect("/login.html", {"Set-Cookie": cookie})
 
+@app.route('/register', methods=['POST'])
+def register_user(headers, body):
+    username, password = auth.read_credentials(headers, body)
+    return auth.register_page(*auth.create_user(username, password))
+
 @app.route('/submit-info', methods=['POST'])
 @auth.login_required
 def submit_info(headers, body):

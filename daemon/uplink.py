@@ -26,7 +26,8 @@ def ask(method, path, headers, body=None):
     except (OSError, http.client.HTTPException):
         error = json.dumps({"error": "tracker unreachable"}).encode()
         return 502, {"Content-Type": "application/json"}, error
-    kind = {"Content-Type": reply.getheader("Content-Type") or "application/json"}
+    kind = reply.getheader("Content-Type") or "application/json"
+    kind = {"Content-Type": kind}
     if reply.getheader("Set-Cookie"):
         kind["Set-Cookie"] = reply.getheader("Set-Cookie")
     return reply.status, kind, data

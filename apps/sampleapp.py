@@ -106,6 +106,10 @@ def login_user(headers, body):
     cookie = auth.session_cookie(local, 3600)
     return auth.redirect("/index.html", {"Set-Cookie": cookie})
 
+@app.route('/register', methods=['POST'])
+def register_user(headers, body):
+    return uplink.ask("POST", "/register", headers, body)
+
 @app.route('/logout', methods=['POST'])
 def logout_user(headers, body):
     # auth.destroy_session(headers.get("x-session"))
