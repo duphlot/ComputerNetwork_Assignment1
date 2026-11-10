@@ -29,6 +29,7 @@ Requirement:
 """
 import socket
 import threading
+import zlib
 from .response import *
 from .httpadapter import HttpAdapter
 from .dictionary import CaseInsensitiveDict
@@ -40,8 +41,6 @@ PROXY_PASS = {
     "app1.local": ('192.168.56.103', 9001),
     "app2.local": ('192.168.56.103', 9002),
 }
-turns = {}
-turns_lock = threading.Lock()
 
 
 def forward_request(host, port, request):
@@ -80,7 +79,7 @@ def forward_request(host, port, request):
         ).encode('utf-8')
 
 
-def resolve_routing_policy(hostname, routes):
+def resolve_routing_policy(hostname, routes, client_ip=''):
     """
     Handles an routing policy to return the matching proxy_pass.
     It determines the target backend to forward the request to.
@@ -108,10 +107,7 @@ def resolve_routing_policy(hostname, routes):
             proxy_host = '127.0.0.1'
             proxy_port = '9000'
         elif len(proxy_map) > 1:
-            with turns_lock:
-                turn = turns.get(hostname, 0)
-                turns[hostname] = turn + 1
-            chosen = proxy_map[turn % len(proxy_map)]
+            chosen = proxy_map[zlib.crc32(client_ip.encode()) % len(proxy_map)]
             proxy_host, proxy_port = chosen.split(":", 2)
         elif len(value) == 1:
             proxy_host, proxy_port = proxy_map[0].split(":", 2)
@@ -158,7 +154,7 @@ def handle_client(ip, port, conn, addr, routes):
 
     # Resolve the matching destination in routes and need conver port
     # to integer value
-    resolved_host, resolved_port = resolve_routing_policy(hostname, routes)
+    resolved_host, resolved_port = resolve_routing_policy(hostname, routes, addr[0])
     try:
         resolved_port = int(resolved_port)
     except ValueError:

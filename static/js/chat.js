@@ -276,7 +276,6 @@ $('logout').onclick = async () => {
 	$('status').textContent = 'Starting your peer';
 	const peer = await post('/start-peer', {});
 	const info = { port: peer.port };
-	if (/^\d+\.\d+\.\d+\.\d+$/.test(location.hostname)) info.ip = location.hostname;
 	await post('/submit-info', info);
 	await post('/add-list', {});
 	$('port').textContent = 'UDP peer :' + peer.port;
