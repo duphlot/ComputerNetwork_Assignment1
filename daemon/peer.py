@@ -2,12 +2,11 @@ import base64
 import json
 import os
 import re
+import socket
 import struct
 import threading
 import time
 from urllib.parse import parse_qs
-
-from streaprous_socket import streaprous_udp_connection as udp
 
 from . import chat
 from .chat import ChatError, parse_address, parse_json, valid_channel
@@ -17,14 +16,11 @@ from .file_transfer import (
 )
 from .response import BASE_DIR
 
-STREAM_ID = 1
-FILE_STREAM = 2
+CHAT_FRAME = ord("{")
 LENGTH = struct.Struct("!I")
 MAX_FRAME = 65536
 MAX_FILE = 100 * 1024 * 1024
 MAX_UPLOAD = 2 * 1024 * 1024
-FLUSH_EVERY = 16
-FLUSH_WAIT = 30
 REPLY_WAIT = 60
 NAME_WAIT = 30
 POLL_SECONDS = 1
@@ -68,13 +64,18 @@ def check_text(text):
 
 
 class Peer:
-    def __init__(self, username, host="0.0.0.0", port=0, **options):
+    def __init__(self, username, host="0.0.0.0", port=0):
         self.username = username
-        self.options = options
-        self.listener = udp.Listener(host, port, **options)
-        self.port = self.listener.local_addr[1]
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.listener.bind((host, port))
+        self.listener.listen()
+        self.listener.settimeout(POLL_SECONDS)
+        self.port = self.listener.getsockname()[1]
         self.lock = threading.Lock()
+        self.chat_lock = threading.Lock()
         self.links = {}
+        self.file_links = {}
         self.connected = {}
         self.known = {}
         self.history = []
@@ -91,34 +92,63 @@ class Peer:
         self.running = False
         self.listener.close()
         with self.lock:
-            links = list(self.links.values())
+            links = list(self.links.values()) + list(self.file_links.values())
         for link in links:
             link.close()
 
     def accept_loop(self):
         while self.running:
-            accepted = self.listener.accept(POLL_SECONDS)
-            if accepted is None:
+            try:
+                sock, addr = self.listener.accept()
+            except socket.timeout:
                 continue
-            connection, addr = accepted
+            except OSError:
+                return
             threading.Thread(
-                target=self.read_peer, args=(connection, addr), daemon=True
-            ).start()
-            threading.Thread(
-                target=self.read_file, args=(connection, addr), daemon=True
+                target=self.read_peer, args=(sock, addr), daemon=True
             ).start()
 
     def read_peer(self, connection, addr):
         deframer = Deframer()
+        receiver = None
+        connection.settimeout(POLL_SECONDS)
         try:
             while self.running:
-                data = connection.recv(STREAM_ID, timeout=POLL_SECONDS)
-                if not data:
+                try:
+                    data = connection.recv(65536)
+                except socket.timeout:
                     continue
+                if not data:
+                    return
                 for body in deframer.feed(data):
-                    self.receive(json.loads(body), addr)
-        except (ValueError, ConnectionError):
+                    if body[0] == CHAT_FRAME:
+                        self.receive(json.loads(body), addr)
+                        continue
+                    if receiver is None:
+                        receiver = self.file_receiver(addr)
+                    try:
+                        reply = receiver.handle(body[0], body[1:])
+                    except (ValueError, KeyError, TypeError, OSError,
+                            struct.error):
+                        reply = make_json_frame(ERROR, {"reason": "bad frame"})
+                    if reply is not None:
+                        connection.sendall(reply)
+        except (ValueError, OSError):
             pass
+        finally:
+            connection.close()
+
+    def file_receiver(self, addr):
+        sender = None
+        for _ in range(NAME_WAIT):
+            sender = self.names.get(addr)
+            if sender:
+                break
+            time.sleep(0.1)
+        sender = sender or "{}_{}".format(*addr)
+        folder = os.path.join(DOWNLOAD_DIR, self.username, folder_name(sender))
+        os.makedirs(folder, exist_ok=True)
+        return FileReceiver(folder)
 
     def receive(self, message, addr):
         try:
@@ -163,29 +193,41 @@ class Peer:
             self.history.append(entry)
             return dict(entry)
 
-    def link(self, ip, port):
+    def link(self, ip, port, files=False):
+        table = self.file_links if files else self.links
         with self.lock:
-            if (ip, port) not in self.links:
-                self.links[(ip, port)] = udp.Connection(
-                    ("", 0), peer_addr=(ip, port), **self.options
-                )
-            return self.links[(ip, port)]
+            if (ip, port) not in table:
+                sock = socket.create_connection((ip, port), timeout=POLL_SECONDS)
+                sock.settimeout(None)
+                table[(ip, port)] = sock
+            return table[(ip, port)]
+
+    def drop(self, ip, port, files=False):
+        table = self.file_links if files else self.links
+        with self.lock:
+            link = table.pop((ip, port), None)
+        if link is not None:
+            link.close()
 
     def deliver(self, ip, port, message):
         try:
-            self.link(ip, port).send(STREAM_ID, frame(message))
+            with self.chat_lock:
+                self.link(ip, port).sendall(frame(message))
         except (ConnectionError, OSError):
+            self.drop(ip, port)
             return False
         return True
 
     def connect(self, ip, port, name=None):
-        hello = {"type": "hello", "from": self.username, "port": self.port}
-        if not self.deliver(ip, port, hello):
+        if not self.deliver(ip, port, self.hello()):
             raise ChatError(502, "could not reach peer")
         with self.lock:
             self.connected[(ip, port)] = time.time()
             if name:
                 self.known[name] = (ip, port)
+
+    def hello(self):
+        return {"type": "hello", "from": self.username, "port": self.port}
 
     def send_direct(self, ip, port, text):
         with self.lock:
@@ -256,19 +298,23 @@ class Peer:
         def run():
             with gate:
                 try:
-                    link = self.link(ip, port)
+                    link = self.link(ip, port, files=True)
+                    link.sendall(frame(self.hello()))
                     for count, data in enumerate(file_to_frames(path, tid)):
-                        link.send(FILE_STREAM, data)
+                        link.sendall(data)
                         entry["done"] = min(count, entry["total"])
-                        if count % FLUSH_EVERY == FLUSH_EVERY - 1:
-                            if not link.flush(FLUSH_WAIT):
-                                raise ConnectionError("peer not responding")
                     deframer = Deframer()
+                    link.settimeout(POLL_SECONDS)
                     end = time.monotonic() + REPLY_WAIT
                     while entry["state"] == "sending":
                         if time.monotonic() > end:
                             raise ConnectionError("no reply from peer")
-                        data = link.recv(FILE_STREAM, timeout=POLL_SECONDS)
+                        try:
+                            data = link.recv(65536)
+                        except socket.timeout:
+                            continue
+                        if not data:
+                            raise ConnectionError("peer closed")
                         for body in deframer.feed(data):
                             info = json.loads(body[1:])
                             if info.get("id") == tid:
@@ -291,51 +337,16 @@ class Peer:
                                             False, name,
                                         )
                 except (ConnectionError, OSError, ValueError) as error:
+                    self.drop(ip, port, files=True)
                     entry["state"] = "failed"
                     entry["reason"] = str(error) or "error"
 
         threading.Thread(target=run, daemon=True).start()
         return dict(entry)
 
-    def read_file(self, connection, addr):
-        deframer = Deframer()
-        receiver = None
-        try:
-            while self.running:
-                data = connection.recv(FILE_STREAM, timeout=POLL_SECONDS)
-                for body in deframer.feed(data):
-                    if receiver is None:
-                        sender = None
-                        for _ in range(NAME_WAIT):
-                            sender = self.names.get(addr)
-                            if sender:
-                                break
-                            time.sleep(0.1)
-                        sender = sender or "{}_{}".format(*addr)
-                        folder = os.path.join(
-                            DOWNLOAD_DIR, self.username, folder_name(sender)
-                        )
-                        os.makedirs(folder, exist_ok=True)
-                        receiver = FileReceiver(folder)
-                    try:
-                        reply = receiver.handle(body[0], body[1:])
-                    except (ValueError, KeyError, TypeError, OSError,
-                            struct.error):
-                        reply = make_json_frame(ERROR, {"reason": "bad frame"})
-                    if reply is None:
-                        continue
-                    connection.send(FILE_STREAM, reply)
-        except (ValueError, ConnectionError):
-            pass
-
     def file_status(self):
         with self.lock:
             return {"transfers": [dict(t) for t in self.transfers.values()]}
-
-    def flush(self, timeout=None):
-        with self.lock:
-            links = list(self.links.values())
-        return all(link.flush(timeout) for link in links)
 
     def messages(self, kind, key, after=0):
         with self.lock:

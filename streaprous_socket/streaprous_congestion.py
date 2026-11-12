@@ -1,4 +1,4 @@
-from .streaprous_packet import MSS
+from .streaprous_reliability import MSS
 from enum import Enum
 INITIAL_WINDOW = 10 * MSS
 

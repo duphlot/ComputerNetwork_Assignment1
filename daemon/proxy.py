@@ -101,7 +101,7 @@ def resolve_routing_policy(hostname, routes, client_ip=''):
             print("[Proxy] Emtpy resolved routing of hostname {}".format(hostname))
             print("Empty proxy_map result")
             # TODO: implement the error handling for non mapped host
-            #       the policy is design by team, but it can be
+            #       the policy is design by team, but it can be 
             #       basic default host in your self-defined system
             # Use a dummy host to raise an invalid connection
             proxy_host = '127.0.0.1'
@@ -111,7 +111,7 @@ def resolve_routing_policy(hostname, routes, client_ip=''):
             proxy_host, proxy_port = chosen.split(":", 2)
         elif len(value) == 1:
             proxy_host, proxy_port = proxy_map[0].split(":", 2)
-        #elif: # apply the policy handling
+        #elif: # apply the policy handling 
         #   proxy_map
         #   policy
         else:
@@ -162,7 +162,7 @@ def handle_client(ip, port, conn, addr, routes):
 
     if resolved_host:
         print("[Proxy] Host name {} is forwarded to {}:{}".format(hostname,resolved_host, resolved_port))
-        response = forward_request(resolved_host, resolved_port, request)
+        response = forward_request(resolved_host, resolved_port, request)        
     else:
         response = (
             "HTTP/1.1 404 Not Found\r\n"
@@ -177,12 +177,12 @@ def handle_client(ip, port, conn, addr, routes):
 
 def run_proxy(ip, port, routes):
     """
-    Starts the proxy server and listens for incoming connections.
+    Starts the proxy server and listens for incoming connections. 
 
     The process dinds the proxy server to the specified IP and port.
     In each incomping connection, it accepts the connections and
     spawns a new thread for each client using `handle_client`.
-
+ 
 
     :params ip (str): IP address to bind the proxy server.
     :params port (int): port number to listen on.

@@ -1,5 +1,7 @@
 from .streaprous_rtt import MAX_RTO, RttEstimator
-from .streaprous_packet import MAX_SACK_BLOCKS, MSS
+
+MSS = 1180
+MAX_SACK_BLOCKS = MSS // 8
 
 LOSS_TRIPLE_DUP_ACK = 1
 LOSS_TIMEOUT = 2
