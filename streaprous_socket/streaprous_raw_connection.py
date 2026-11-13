@@ -54,29 +54,36 @@ conn_struct = namedtuple('conn_struct', [
     'server_seq',
     'client_seq',
     'expected_final_ack',
-    'last_activity'
-])
+    'last_activity',
+    'sender',
+    'receiver',
+    'flow',
+    'reno',
+    'stash',
+    'send_base',
+    'recv_base'
+], defaults=(None,) * 7)
+
+
+def new_tcp_fields():
+    return dict(
+        sender=SelectiveRepeatSender(),
+        receiver=SelectiveRepeatReceiver(5840),
+        flow=Window(),
+        reno=Reno(initial_window=MSS),
+        stash=[]
+    )
+
+
+def carry_tcp_fields(new, old, **extra):
+    return new._replace(sender=old.sender, receiver=old.receiver, flow=old.flow,
+                        reno=old.reno, stash=old.stash, **extra)
 
 
 # Global table to manage multiple connection
 # The mapping include {key: value} as { (client_ip, client_port): conn_struct }
 connections = {}
 connections_lock = threading.Lock()
-
-
-class TcpState:
-    def __init__(self):
-        window = 5840
-        self.sender = SelectiveRepeatSender()
-        self.receiver = SelectiveRepeatReceiver(window)
-        self.flow = Window()
-        self.reno = Reno(initial_window=MSS)
-        self.stash = []
-        self.send_base = None
-        self.recv_base = None
-
-
-tcp_states = {}
 
 
 # Management structure to serialize the 3-way handshake
@@ -516,7 +523,8 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                         server_seq=server_seq,
                         client_seq=pkt_seq,
                         expected_final_ack=server_seq + 1,
-                        last_activity=time.time()
+                        last_activity=time.time(),
+                        **new_tcp_fields()
                     )
                     session = connections[client_key]
 
@@ -573,6 +581,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                                 expected_final_ack=session.expected_final_ack,
                                 last_activity=time.time()
                             )
+                            connections[client_key] = carry_tcp_fields(connections[client_key], session, send_base=pkt_ack, recv_base=pkt_seq)
                             session = connections[client_key]
 
                         # Clear handshake in progress flag
@@ -615,6 +624,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                         expected_final_ack=session.expected_final_ack,
                         last_activity=time.time()
                     )
+                    connections[client_key] = carry_tcp_fields(connections[client_key], session, send_base=pkt_ack, recv_base=pkt_seq)
                     session = connections[client_key]
 
                 # Clear handshake in progress flag
@@ -655,7 +665,7 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
     
     # Get the packet queue for this connection from the dispatcher
     packet_queue = get_packet_queue(client_key)
-    state = tcp_states.setdefault(client_key, TcpState())
+    state = conn_info
     
     print(f"[Streap_raw] run_conn_recv: Starting receive loop for {client_ip}:{client_port} (waiting for data...)")
     
@@ -754,9 +764,6 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
                     print(f"[Streap_raw] Received payload: {app_payload[:100]}...")
                     
 
-                    if state.recv_base is None:
-                        state.recv_base = session.client_seq
-                    
                     state.receiver.on_segment(pkt_seq - state.recv_base, app_payload)
                     window = 5840
                     app_payload = state.receiver.read(window)
@@ -825,14 +832,12 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
         session = connections[client_key]
     
     try:
-        state = tcp_states.setdefault(client_key, TcpState())
+        state = conn_info
         packets = get_packet_queue(client_key)
-        sender = state.sender
-        if state.send_base is None:
-            state.send_base = session.server_seq
-
+        sender: SelectiveRepeatSender = state.sender
         sender.write(payload)
 
+        # main logic
         while sender.pending or sender.unacked:
             now = time.monotonic()
             in_flight = sender.bytes_in_flight()
@@ -866,14 +871,19 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
                 tcp_packet = packet[(packet[0] & 0x0F) * 4:]
                 tcph = struct.unpack('!HHLLBBHHH', tcp_packet[:20]) if len(tcp_packet) >= 20 else None
                 if tcph and tcph[0] == client_port:
+                    flags = tcph[5]
+                    ack_flag = (flags & 0x10) >> 4
+                    fin_flag = (flags & 0x01)
+                    rst_flag = (flags & 0x04) >> 2
                     has_data = len(tcp_packet) > ((tcp_packet[12] >> 4) & 0x0F) * 4
-                    if has_data or tcph[5] & 0x05:
+                    
+                    if has_data or fin_flag or rst_flag:
                         state.stash.append((packet, addr))
-                    if tcph[5] & 0x04:
+                    if rst_flag:
                         return -1
 
                     state.flow.on_rwnd(tcph[6])
-                    if tcph[5] & 0x10:
+                    if ack_flag:
 
                         result = sender.on_ack(tcph[3] - state.send_base, [], now)
 
@@ -927,7 +937,6 @@ def close_connection(s: socket.socket, conn_info: conn_struct):
     
     # Clean up packet queue
     remove_packet_queue(client_key)
-    tcp_states.pop(client_key, None)
 
 
 def close_all_connections():
