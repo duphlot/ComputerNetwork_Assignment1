@@ -161,7 +161,7 @@ class SelectiveRepeatSender:
 
         return result
 
-    def on_timeout(self, now):
+    def timeout(self, now):
         """Mark segments whose timer expired as due for retransmission and back off their timeout."""
         expired = False
         for seq, record in self.unacked.items():

@@ -22,7 +22,7 @@ segment = namedtuple('segment', [
 ])
 
 
-def build_segment(seq, ack_seq, payload=b'', ack=0, sack=0, window=0):
+def make_pkt(seq, ack_seq, payload=b'', ack=0, sack=0, window=0):
     if len(payload) > MSS:
         raise ValueError('payload exceeds MSS')
     flags = (sack << 5) + (ack << 4)
@@ -42,19 +42,28 @@ def build_segment(seq, ack_seq, payload=b'', ack=0, sack=0, window=0):
     return header + payload
 
 
-def parse_segment(data):
-    if len(data) < HEADER_SIZE:
-        raise ValueError('segment shorter than header')
+def corrupt(rcvpkt):
+    if len(rcvpkt) < HEADER_SIZE:
+        return True
     seq, ack_seq, flags, window, segment_checksum = struct.unpack(
-        HEADER_FORMAT, data[:HEADER_SIZE]
+        HEADER_FORMAT, rcvpkt[:HEADER_SIZE]
     )
-    payload = data[HEADER_SIZE:]
+    payload = rcvpkt[HEADER_SIZE:]
 
     header_temp = struct.pack(HEADER_FORMAT, seq, ack_seq, flags, window, 0)
-    if checksum(header_temp + payload) != segment_checksum:
-        raise ValueError('checksum mismatch')
+    return checksum(header_temp + payload) != segment_checksum
 
-    return segment(seq, ack_seq, flags, window, payload)
+
+def isACK(rcvpkt):
+    flags = struct.unpack(HEADER_FORMAT, rcvpkt[:HEADER_SIZE])[2]
+    return flags & ACK != 0
+
+
+def extract(rcvpkt):
+    seq, ack_seq, flags, window, _ = struct.unpack(
+        HEADER_FORMAT, rcvpkt[:HEADER_SIZE]
+    )
+    return segment(seq, ack_seq, flags, window, rcvpkt[HEADER_SIZE:])
 
 
 def build_sack(blocks):

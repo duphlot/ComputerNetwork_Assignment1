@@ -6,13 +6,14 @@ import time
 from .streaprous_congestion import Reno
 from .streaprous_flow_control import Window
 from .streaprous_packet import (
-    ACK,
     MAX_SEGMENT_SIZE,
     SACK,
     build_sack,
-    build_segment,
+    corrupt,
+    extract,
+    isACK,
+    make_pkt,
     parse_sack,
-    parse_segment,
 )
 from .streaprous_reliability import (
     SelectiveRepeatReceiver,
@@ -48,7 +49,7 @@ class Connection:
         for thread in self.threads:
             thread.start()
 
-    def send(self, data):
+    def rdt_send(self, data):
         with self.lock:
             self.check()
             self.sender.write(data)
@@ -109,26 +110,23 @@ class Connection:
         )
         window = min(congestion_room, flow_room) + resend
         for seq, data in self.sender.next_segments(window, now):
-            self.transmit(seq, 0, data)
+            self.udt_send(make_pkt(seq, 0, data))
 
-    def transmit(self, seq, ack_seq, payload=b'', ack=0, sack=0, window=0):
+    def udt_send(self, sndpkt):
         if self.peer_addr is None:
             return
         try:
-            self.sock.sendto(
-                build_segment(seq, ack_seq, payload, ack, sack, window),
-                self.peer_addr
-            )
+            self.sock.sendto(sndpkt, self.peer_addr)
         except OSError:
             return
 
     def send_ack(self):
         blocks = self.receiver.sack_blocks()
-        self.transmit(
+        self.udt_send(make_pkt(
             0, self.receiver.ack(), build_sack(blocks),
             ack=1, sack=1 if blocks else 0,
             window=max(0, self.receiver.rwnd())
-        )
+        ))
 
     def read_loop(self):
         while self.running:
@@ -138,19 +136,18 @@ class Connection:
                 continue
             except OSError:
                 return
-            self.read_datagram(data, addr)
+            self.rdt_rcv(data, addr)
 
-    def read_datagram(self, data, addr):
-        try:
-            segment = parse_segment(data)
-        except ValueError:
+    def rdt_rcv(self, rcvpkt, addr):
+        if corrupt(rcvpkt):
             return
+        segment = extract(rcvpkt)
         with self.lock:
             if self.peer_addr is None:
                 self.peer_addr = addr
             elif addr != self.peer_addr:
                 return
-            if segment.flags & ACK:
+            if isACK(rcvpkt):
                 self.read_ack(segment)
             else:
                 self.read_data(segment)
@@ -187,7 +184,7 @@ class Connection:
             return
         now = time.monotonic()
         try:
-            kind = self.sender.on_timeout(now)
+            kind = self.sender.timeout(now)
         except TimeoutError as error:
             self.error = error
             self.readable.notify_all()
@@ -196,7 +193,7 @@ class Connection:
             self.congestion.on_loss(now)
         waiting = self.sender.pending or self.sender.unacked
         if waiting and self.flow.probe_due(now):
-            self.transmit(self.sender.next_seq, 0)
+            self.udt_send(make_pkt(self.sender.next_seq, 0))
         self.pump()
 
 
@@ -242,16 +239,14 @@ class Listener:
             except OSError:
                 return
             if connection is not None:
-                connection.read_datagram(data, addr)
+                connection.rdt_rcv(data, addr)
 
     def lookup(self, data, addr):
         with self.lock:
             connection = self.connections.get(addr)
             if connection is not None:
                 return connection
-            try:
-                parse_segment(data)
-            except ValueError:
+            if corrupt(data):
                 return None
             connection = Connection(
                 peer_addr=addr, capacity=self.capacity,
