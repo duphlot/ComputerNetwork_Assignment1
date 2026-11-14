@@ -6,33 +6,23 @@ import time
 from .streaprous_congestion import Reno
 from .streaprous_flow_control import Window
 from .streaprous_packet import (
-    FLAG_ACK,
-    FLAG_SACK,
+    ACK,
     MAX_SEGMENT_SIZE,
-    Segment,
-    decode_sack,
-    decode_segment,
-    encode_sack,
-    encode_segment,
+    SACK,
+    build_sack,
+    build_segment,
+    parse_sack,
+    parse_segment,
 )
 from .streaprous_reliability import (
-    LOSS_TRIPLE_DUP_ACK,
     SelectiveRepeatReceiver,
     SelectiveRepeatSender,
 )
 
 
-class Stream:
-    def __init__(self, capacity):
-        self.sender = SelectiveRepeatSender()
-        self.receiver = SelectiveRepeatReceiver(capacity)
-        self.flow = Window(capacity)
-        self.error = None
-
-
 class Connection:
-    def __init__(self, local_addr=None, peer_addr=None, link=None,
-                 capacity=65536, tick=0.05, sock=None, on_close=None):
+    def __init__(self, local_addr=None, peer_addr=None, capacity=65536,
+                 tick=0.05, sock=None):
         self.owns_socket = sock is None
         if sock is None:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -40,13 +30,13 @@ class Connection:
             sock.settimeout(tick)
         self.sock = sock
         self.local_addr = self.sock.getsockname()
-        self.on_close = on_close
         self.peer_addr = peer_addr
+        self.sender = SelectiveRepeatSender()
+        self.receiver = SelectiveRepeatReceiver(capacity)
+        self.flow = Window(capacity)
         self.congestion = Reno()
-        self.link = link
-        self.capacity = capacity
+        self.error = None
         self.tick = tick
-        self.streams = {}
         self.lock = threading.RLock()
         self.readable = threading.Condition(self.lock)
         self.running = True
@@ -58,32 +48,21 @@ class Connection:
         for thread in self.threads:
             thread.start()
 
-    def connect(self, peer_addr):
-        self.peer_addr = peer_addr
-
-    def stream(self, stream_id):
+    def send(self, data):
         with self.lock:
-            if stream_id not in self.streams:
-                self.streams[stream_id] = Stream(self.capacity)
-            return self.streams[stream_id]
+            self.check()
+            self.sender.write(data)
+            self.pump()
 
-    def send(self, stream_id, data):
-        with self.lock:
-            state = self.stream(stream_id)
-            self.check(state)
-            state.sender.write(data)
-            self.pump(stream_id, state)
-
-    def recv(self, stream_id, max_bytes=65536, timeout=None):
+    def recv(self, max_bytes=65536, timeout=None):
         deadline = None if timeout is None else time.monotonic() + timeout
         with self.readable:
-            state = self.stream(stream_id)
             while True:
-                data = state.receiver.read(max_bytes)
+                data = self.receiver.read(max_bytes)
                 if data:
-                    self.send_ack(stream_id, state)
+                    self.send_ack()
                     return data
-                self.check(state)
+                self.check()
                 if not self.running:
                     return b""
                 remaining = None
@@ -97,12 +76,8 @@ class Connection:
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
             with self.lock:
-                idle = all(
-                    not state.sender.pending and not state.sender.unacked
-                    for state in self.streams.values()
-                )
-                for state in self.streams.values():
-                    self.check(state)
+                self.check()
+                idle = not self.sender.pending and not self.sender.unacked
             if idle:
                 return True
             if deadline is not None and time.monotonic() >= deadline:
@@ -115,51 +90,45 @@ class Connection:
             self.readable.notify_all()
         if self.owns_socket:
             self.sock.close()
-        if self.on_close:
-            self.on_close(self)
 
-    def check(self, state):
-        if state.error is not None:
-            raise ConnectionError(str(state.error))
+    def check(self):
+        if self.error is not None:
+            raise ConnectionError(str(self.error))
 
-    def pump(self, stream_id, state):
+    def pump(self):
         now = time.monotonic()
-        if state.flow.rwnd == 0:
+        if self.flow.rwnd == 0:
             return
-        in_flight = sum(
-            s.sender.bytes_in_flight() for s in self.streams.values()
-        )
+        in_flight = self.sender.bytes_in_flight()
         congestion_room = max(0, self.congestion.window - in_flight)
-        flow_room = state.flow.allowed(state.sender.bytes_in_flight())
+        flow_room = self.flow.allowed(in_flight)
         resend = sum(
             len(record["data"])
-            for record in state.sender.unacked.values()
+            for record in self.sender.unacked.values()
             if record["due"]
         )
         window = min(congestion_room, flow_room) + resend
-        for seq, data in state.sender.next_segments(window, now):
-            self.transmit(Segment(stream_id, seq=seq, payload=data))
+        for seq, data in self.sender.next_segments(window, now):
+            self.transmit(seq, 0, data)
 
-    def transmit(self, segment):
+    def transmit(self, seq, ack_seq, payload=b'', ack=0, sack=0, window=0):
         if self.peer_addr is None:
             return
-        data = encode_segment(segment)
-        outputs = self.link(data) if self.link else [data]
-        for output in outputs:
-            try:
-                self.sock.sendto(output, self.peer_addr)
-            except OSError:
-                return
+        try:
+            self.sock.sendto(
+                build_segment(seq, ack_seq, payload, ack, sack, window),
+                self.peer_addr
+            )
+        except OSError:
+            return
 
-    def send_ack(self, stream_id, state):
-        blocks = state.receiver.sack_blocks()
-        flags = FLAG_ACK | (FLAG_SACK if blocks else 0)
-        self.transmit(Segment(
-            stream_id, flags,
-            ack=state.receiver.ack(),
-            rwnd=max(0, state.receiver.rwnd()),
-            payload=encode_sack(blocks),
-        ))
+    def send_ack(self):
+        blocks = self.receiver.sack_blocks()
+        self.transmit(
+            0, self.receiver.ack(), build_sack(blocks),
+            ack=1, sack=1 if blocks else 0,
+            window=max(0, self.receiver.rwnd())
+        )
 
     def read_loop(self):
         while self.running:
@@ -173,7 +142,7 @@ class Connection:
 
     def read_datagram(self, data, addr):
         try:
-            segment = decode_segment(data)
+            segment = parse_segment(data)
         except ValueError:
             return
         with self.lock:
@@ -181,68 +150,63 @@ class Connection:
                 self.peer_addr = addr
             elif addr != self.peer_addr:
                 return
-            state = self.stream(segment.stream_id)
-            if segment.has(FLAG_ACK):
-                self.read_ack(segment, state)
+            if segment.flags & ACK:
+                self.read_ack(segment)
             else:
-                self.read_data(segment, state)
+                self.read_data(segment)
 
-    def read_data(self, segment, state):
-        state.receiver.on_segment(segment.seq, segment.payload)
-        self.send_ack(segment.stream_id, state)
+    def read_data(self, segment):
+        self.receiver.on_segment(segment.seq, segment.payload)
+        self.send_ack()
         self.readable.notify_all()
 
-    def read_ack(self, segment, state):
+    def read_ack(self, segment):
         try:
             sack = []
-            if segment.has(FLAG_SACK):
-                sack = decode_sack(segment.payload)
+            if segment.flags & SACK:
+                sack = parse_sack(segment.payload)
         except ValueError:
             return
         now = time.monotonic()
-        state.flow.on_rwnd(segment.rwnd)
-        result = state.sender.on_ack(segment.ack, sack, now)
+        self.flow.on_rwnd(segment.window)
+        result = self.sender.on_ack(segment.ack_seq, sack, now)
         if result.acked_bytes:
             self.congestion.on_ack(result.acked_bytes, result.rtt_sample, now)
         if result.is_dup:
             self.congestion.on_dup_ack(now)
-        if result.triple_dup:
-            self.congestion.on_loss(LOSS_TRIPLE_DUP_ACK, now)
-        self.pump(segment.stream_id, state)
+        self.pump()
 
     def timer_loop(self):
         while self.running:
             time.sleep(self.tick)
             with self.lock:
-                for stream_id, state in list(self.streams.items()):
-                    self.step(stream_id, state)
+                self.step()
 
-    def step(self, stream_id, state):
-        if state.error is not None:
+    def step(self):
+        if self.error is not None:
             return
         now = time.monotonic()
         try:
-            kind = state.sender.on_timeout(now)
+            kind = self.sender.on_timeout(now)
         except TimeoutError as error:
-            state.error = error
+            self.error = error
             self.readable.notify_all()
             return
         if kind:
-            self.congestion.on_loss(kind, now)
-        waiting = state.sender.pending or state.sender.unacked
-        if waiting and state.flow.probe_due(now):
-            self.transmit(Segment(stream_id, seq=state.sender.next_seq))
-        self.pump(stream_id, state)
+            self.congestion.on_loss(now)
+        waiting = self.sender.pending or self.sender.unacked
+        if waiting and self.flow.probe_due(now):
+            self.transmit(self.sender.next_seq, 0)
+        self.pump()
 
 
 class Listener:
-    def __init__(self, host, port, capacity=65536, link=None, tick=0.05):
+    def __init__(self, host, port, capacity=65536, tick=0.05):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind((host, port))
         self.sock.settimeout(tick)
         self.local_addr = self.sock.getsockname()
         self.capacity = capacity
-        self.link = link
         self.tick = tick
         self.connections = {}
         self.lock = threading.Lock()
@@ -265,11 +229,6 @@ class Listener:
             connection.close()
         self.sock.close()
 
-    def drop(self, connection):
-        with self.lock:
-            if self.connections.get(connection.peer_addr) is connection:
-                del self.connections[connection.peer_addr]
-
     def read_loop(self):
         while self.running:
             try:
@@ -291,12 +250,12 @@ class Listener:
             if connection is not None:
                 return connection
             try:
-                decode_segment(data)
+                parse_segment(data)
             except ValueError:
                 return None
             connection = Connection(
-                peer_addr=addr, link=self.link, capacity=self.capacity,
-                tick=self.tick, sock=self.sock, on_close=self.drop,
+                peer_addr=addr, capacity=self.capacity,
+                tick=self.tick, sock=self.sock,
             )
             self.connections[addr] = connection
         self.backlog.put((connection, addr))

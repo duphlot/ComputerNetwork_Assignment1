@@ -37,11 +37,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(prog='Backend', description='', epilog='Beckend daemon')
     parser.add_argument('--server-ip', default='0.0.0.0')
     parser.add_argument('--server-port', type=int, default=PORT)
-    parser.add_argument('--tracker', default='127.0.0.1:8000')
  
     args = parser.parse_args()
     ip = args.server_ip
     port = args.server_port
 
     # Prepare and launch the RESTful application
-    create_sampleapp(ip, port, args.tracker)
+    create_sampleapp(ip, port)
