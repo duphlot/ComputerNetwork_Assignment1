@@ -1,6 +1,6 @@
 from .streaprous_packet import MSS
 from enum import Enum
-INITIAL_WINDOW = 10 * MSS
+INITIAL_WINDOW = MSS
 
 
 class RenoState(Enum):
