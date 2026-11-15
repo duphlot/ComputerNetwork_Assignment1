@@ -16,7 +16,6 @@ class AckResult:
 
 class SelectiveRepeatSender:
     def __init__(self, max_retries=MAX_RETRIES):
-        """Set up the send buffer, the table of unacked segments and the RTT estimator."""
         self.pending = bytearray()
         self.send_base = 0
         self.next_seq = 0
@@ -26,11 +25,9 @@ class SelectiveRepeatSender:
         self.dup_acks = 0
 
     def write(self, data):
-        """Queue application bytes to be sent later."""
         self.pending.extend(data)
 
     def next_segments(self, window, now):
-        """Pick the segments to send now, retransmissions first and then new data, within the given window."""
         if window < 0:
             raise ValueError("window must be non-negative")
 
@@ -81,7 +78,6 @@ class SelectiveRepeatSender:
         return segments
 
     def on_ack(self, ack, sack, now):
-        """Process a cumulative ACK plus SACK blocks: drop acked data, take an RTT sample, detect 3 duplicate ACKs."""
         result = AckResult()
 
         if ack < self.send_base or ack > self.next_seq:
@@ -162,7 +158,6 @@ class SelectiveRepeatSender:
         return result
 
     def timeout(self, now):
-        """Mark segments whose timer expired as due for retransmission and back off their timeout."""
         expired = False
         for seq, record in self.unacked.items():
             if record["due"] or now < record["deadline"]:
@@ -175,7 +170,6 @@ class SelectiveRepeatSender:
         return LOSS_TIMEOUT if expired else None
 
     def next_timeout(self):
-        """Return the earliest deadline among unacked segments, or None if nothing is waiting."""
         deadlines = []
         for record in self.unacked.values():
             if not record["due"]:
@@ -183,7 +177,6 @@ class SelectiveRepeatSender:
         return min(deadlines) if deadlines else None
 
     def bytes_in_flight(self):
-        """Return how many bytes are sent but not yet acknowledged."""
         total_bytes = 0
         for record in self.unacked.values():
             total_bytes += len(record["data"])
@@ -192,7 +185,6 @@ class SelectiveRepeatSender:
 
 class SelectiveRepeatReceiver:
     def __init__(self, capacity=65536):
-        """Set up the receive buffer with the given capacity."""
         if capacity <= 0:
             raise ValueError("capacity must be positive")
         self.capacity = capacity
@@ -202,7 +194,6 @@ class SelectiveRepeatReceiver:
         self.out_of_order = {}
 
     def on_segment(self, seq, data):
-        """Store a received segment, buffering out-of-order data and releasing in-order data."""
         if not data:
             return
 
@@ -238,7 +229,6 @@ class SelectiveRepeatReceiver:
             self.rcv_next += len(chunk)
 
     def read(self, max_bytes):
-        """Give the application up to max_bytes of in-order data and free that buffer space."""
         if max_bytes <= 0:
             return b""
         data = bytes(self.ready[:max_bytes])
@@ -247,11 +237,9 @@ class SelectiveRepeatReceiver:
         return data
 
     def ack(self):
-        """Return the cumulative ACK number: the next byte expected."""
         return self.rcv_next
 
     def sack_blocks(self):
-        """Return the byte ranges received out of order so the sender can skip them."""
         blocks = []
         for start, data in sorted(self.out_of_order.items()):
             end = start + len(data)
@@ -262,6 +250,5 @@ class SelectiveRepeatReceiver:
         return blocks[:MAX_SACK_BLOCKS]
 
     def rwnd(self):
-        """Return the free buffer space to advertise as the receive window."""
         buffered = len(self.ready) + sum(len(data) for data in self.out_of_order.values())
         return self.capacity - buffered
