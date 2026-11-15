@@ -226,20 +226,11 @@ class HttpAdapter:
             result = req.hook(req.headers, req._raw_body)
             if inspect.isawaitable(result):
                 result = asyncio.run(result)
-            content_type = "application/json"
-            extra_headers = {}
-            status = 200
-            if isinstance(result, tuple):
-                status, extra_headers, result = result
-                extra_headers = dict(extra_headers)
-                content_type = extra_headers.pop("Content-Type", "text/html")
             if isinstance(result, (dict, list)):
                 result = json.dumps(result)
             if isinstance(result, str):
                 result = result.encode("utf-8")
-            return self.response.assemble(
-                status, result or b"", content_type, extra_headers
-            )
+            return self.response.assemble(200, result or b"", "application/json")
         except Exception as e:
             print("[HttpAdapter] Error running hook: {}".format(e))
             return self.response.assemble(500)
