@@ -148,53 +148,44 @@ class Connection:
             elif addr != self.peer_addr:
                 return
             if isACK(rcvpkt):
-                self.read_ack(segment)
+                try:
+                    sack = []
+                    if segment.flags & SACK:
+                        sack = parse_sack(segment.payload)
+                except ValueError:
+                    return
+                now = time.monotonic()
+                self.flow.on_rwnd(segment.window)
+                result = self.sender.on_ack(segment.ack_seq, sack, now)
+                if result.acked_bytes:
+                    self.congestion.on_ack(result.acked_bytes, result.rtt_sample, now)
+                if result.is_dup:
+                    self.congestion.on_dup_ack(now)
+                self.pump()
             else:
-                self.read_data(segment)
-
-    def read_data(self, segment):
-        self.receiver.on_segment(segment.seq, segment.payload)
-        self.send_ack()
-        self.readable.notify_all()
-
-    def read_ack(self, segment):
-        try:
-            sack = []
-            if segment.flags & SACK:
-                sack = parse_sack(segment.payload)
-        except ValueError:
-            return
-        now = time.monotonic()
-        self.flow.on_rwnd(segment.window)
-        result = self.sender.on_ack(segment.ack_seq, sack, now)
-        if result.acked_bytes:
-            self.congestion.on_ack(result.acked_bytes, result.rtt_sample, now)
-        if result.is_dup:
-            self.congestion.on_dup_ack(now)
-        self.pump()
+                self.receiver.on_segment(segment.seq, segment.payload)
+                self.send_ack()
+                self.readable.notify_all()
 
     def timer_loop(self):
         while self.running:
             time.sleep(self.tick)
             with self.lock:
-                self.step()
-
-    def step(self):
-        if self.error is not None:
-            return
-        now = time.monotonic()
-        try:
-            kind = self.sender.timeout(now)
-        except TimeoutError as error:
-            self.error = error
-            self.readable.notify_all()
-            return
-        if kind:
-            self.congestion.on_loss(now)
-        waiting = self.sender.pending or self.sender.unacked
-        if waiting and self.flow.probe_due(now):
-            self.udt_send(make_pkt(self.sender.next_seq, 0))
-        self.pump()
+                if self.error is not None:
+                    continue
+                now = time.monotonic()
+                try:
+                    kind = self.sender.timeout(now)
+                except TimeoutError as error:
+                    self.error = error
+                    self.readable.notify_all()
+                    continue
+                if kind:
+                    self.congestion.on_loss(now)
+                waiting = self.sender.pending or self.sender.unacked
+                if waiting and self.flow.probe_due(now):
+                    self.udt_send(make_pkt(self.sender.next_seq, 0))
+                self.pump()
 
 
 class Listener:
@@ -235,23 +226,17 @@ class Listener:
             except OSError:
                 return
             try:
-                connection = self.lookup(data, addr)
+                with self.lock:
+                    connection = self.connections.get(addr)
+                    if connection is None:
+                        if corrupt(data):
+                            continue
+                        connection = Connection(
+                            peer_addr=addr, capacity=self.capacity,
+                            tick=self.tick, sock=self.sock,
+                        )
+                        self.connections[addr] = connection
+                        self.backlog.put((connection, addr))
             except OSError:
                 return
-            if connection is not None:
-                connection.rdt_rcv(data, addr)
-
-    def lookup(self, data, addr):
-        with self.lock:
-            connection = self.connections.get(addr)
-            if connection is not None:
-                return connection
-            if corrupt(data):
-                return None
-            connection = Connection(
-                peer_addr=addr, capacity=self.capacity,
-                tick=self.tick, sock=self.sock,
-            )
-            self.connections[addr] = connection
-        self.backlog.put((connection, addr))
-        return connection
+            connection.rdt_rcv(data, addr)
