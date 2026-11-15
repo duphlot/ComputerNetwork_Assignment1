@@ -89,16 +89,16 @@ class SelectiveRepeatSender:
             end = min(end, self.next_seq)
             if start < end:
                 acked_ranges.append((start, end))
-
         acked_ranges.sort()
-        remaining = {}
+
+        remaining_unacked = {}
         rtt_sample = None
         prev_base = self.send_base
 
         for seq, record in sorted(self.unacked.items()):
             left = seq
             right = seq + len(record["data"])
-            unacked_parts = []
+            unacked_ranges = []
 
             for start, end in acked_ranges:
                 if end <= left:
@@ -106,16 +106,15 @@ class SelectiveRepeatSender:
                 if start >= right:
                     break
                 if start > left:
-                    unacked_parts.append((left, start))
+                    unacked_ranges.append((left, start))
                 left = min(end, right)
                 if left == right:
                     break
-
             if left < right:
-                unacked_parts.append((left, right))
+                unacked_ranges.append((left, right))
 
             unacked_bytes = 0
-            for start, end in unacked_parts:
+            for start, end in unacked_ranges:
                 unacked_bytes += end - start
             new_acked_bytes = len(record["data"]) - unacked_bytes
             result.acked_bytes += new_acked_bytes
@@ -131,12 +130,12 @@ class SelectiveRepeatSender:
                     rtt_sample = elapsed
                     record["rtt_sampled"] = True
 
-            for start, end in unacked_parts:
-                rest = record.copy()
-                rest["data"] = record["data"][start - seq : end - seq]
-                remaining[start] = rest
+            for start, end in unacked_ranges:
+                remaining_record = record.copy()
+                remaining_record["data"] = record["data"][start - seq : end - seq]
+                remaining_unacked[start] = remaining_record
 
-        self.unacked = remaining
+        self.unacked = remaining_unacked
         self.send_base = ack
 
         result.is_dup = bool(self.unacked) and ack == prev_base
