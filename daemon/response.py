@@ -22,7 +22,6 @@ The current version supports MIME type detection, content loading and header for
 """
 import datetime
 import os
-import http
 import mimetypes
 from .dictionary import CaseInsensitiveDict
 
@@ -164,8 +163,6 @@ class Response():
                 base_dir = BASE_DIR+"static/"
             elif sub_type == 'html':
                 base_dir = BASE_DIR+"www/"
-            elif sub_type == 'javascript':
-                base_dir = BASE_DIR+"static/"
             else:
                 handle_text_other(sub_type)
         elif main_type == 'image':
@@ -253,26 +250,6 @@ class Response():
         return header_str.encode('utf-8')
 
 
-    def assemble(self, status_code, body=b"", content_type="text/html",
-                 extra_headers=None):
-        now = datetime.datetime.now(datetime.timezone.utc)
-        headers = {
-            "Cache-Control": "no-cache",
-            "Content-Type": content_type,
-            "Content-Length": "{}".format(len(body)),
-            "Date": now.strftime("%a, %d %b %Y %H:%M:%S GMT"),
-            "Connection": "close",
-            "Server": "Streaprous/1.0",
-        }
-        headers.update(extra_headers or {})
-        phrase = http.HTTPStatus(status_code).phrase
-        lines = ["HTTP/1.1 {} {}".format(status_code, phrase)]
-        lines += [
-            "{}: {}".format(key, value) for key, value in headers.items()
-        ]
-        head = "\r\n".join(lines) + "\r\n\r\n"
-        return head.encode("utf-8") + body
-
     def build_notfound(self):
         """
         Constructs a standard 404 Not Found HTTP response.
@@ -314,8 +291,6 @@ class Response():
             base_dir = self.prepare_content_type(mime_type = 'text/html')
         elif mime_type == 'text/css':
             base_dir = self.prepare_content_type(mime_type = 'text/css')
-        elif mime_type == 'text/javascript':
-            base_dir = self.prepare_content_type(mime_type = 'text/javascript')
         elif mime_type == 'application/json' or mime_type == 'application/octet-stream':
             base_dir = self.prepare_content_type(mime_type = 'application/json')
             envelop_content = ""

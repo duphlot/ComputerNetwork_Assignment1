@@ -26,7 +26,6 @@ from .dictionary import CaseInsensitiveDict
 
 import asyncio
 import inspect
-import json
 import time
 
 # Import streaprous raw connection functions
@@ -124,9 +123,6 @@ class HttpAdapter:
 
         # Handle the request
         msg = conn.recv(1024).decode()
-        msg = self.complete_request(
-            msg, lambda: conn.recv(1024).decode(errors="replace")
-        )
         req.prepare(msg, routes)
         print("[HttpAdapter] Invoke handle_client connection {}".format(addr))
 
@@ -134,7 +130,10 @@ class HttpAdapter:
         response = b""
         try:
             if req.hook:
-                response = self.run_hook(req)
+                #
+                # TODO: handle for App hook here
+                #
+                response = b""
             else:
                 # Build response
                 response = resp.build_response(req)
@@ -174,17 +173,14 @@ class HttpAdapter:
 
         # Prepare request
         msg = data.decode("utf-8")
-        msg = self.complete_request(
-            msg,
-            lambda: (run_conn_recv(raw_socket, conn_info) or b"").decode(
-                "utf-8", errors="replace"
-            ),
-        )
         req.prepare(msg, routes)
         
         # Handle request hook
         if req.hook:
-            response = self.run_hook(req)
+            #
+            # TODO: handle for App hook here
+            #
+            response = ""
         else:
             # Build response - returns bytes
             response = resp.build_response(req)
@@ -192,48 +188,18 @@ class HttpAdapter:
         # Send response using streaprous raw connection
         response = response if isinstance(response, bytes) else response.encode("utf-8")
         print(f"[HttpAdapter] HTTP Response ({len(response)} bytes): {response[:200]}")
-        for start in range(0, len(response), 1400):
-            run_conn_send(raw_socket, conn_info, response[start:start + 1400])
+        #
+        # TODO run_conn_send packet
+        # run_conn_send(..)
         
         # Wait longer to ensure response is transmitted, client processes it, and sends ACK
         import time
         time.sleep(5.0)
         
         # Close connection with FIN packet
-        close_connection(raw_socket, conn_info)
-
-    def complete_request(self, msg, read_more):
-        while True:
-            head, separator, body = msg.partition("\r\n\r\n")
-            length = 0
-            for line in head.split("\r\n")[1:]:
-                name, _, value = line.partition(":")
-                if name.strip().lower() == "content-length":
-                    try:
-                        length = int(value.strip())
-                    except ValueError:
-                        length = 0
-                    break
-            if separator and len(body.encode("utf-8")) >= length:
-                return msg
-            chunk = read_more()
-            if not chunk:
-                return msg
-            msg += chunk
-
-    def run_hook(self, req):
-        try:
-            result = req.hook(req.headers, req._raw_body)
-            if inspect.isawaitable(result):
-                result = asyncio.run(result)
-            if isinstance(result, (dict, list)):
-                result = json.dumps(result)
-            if isinstance(result, str):
-                result = result.encode("utf-8")
-            return self.response.assemble(200, result or b"", "application/json")
-        except Exception as e:
-            print("[HttpAdapter] Error running hook: {}".format(e))
-            return self.response.assemble(500)
+        #
+        # TODO run_conn_send packet
+        # close_connection(...)
 
     async def handle_client_coroutine(self, reader, writer):
         """
