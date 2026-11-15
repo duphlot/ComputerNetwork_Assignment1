@@ -17,7 +17,7 @@ class Reno:
         self.dup_ack_count = 0
         self.state = RenoState.SLOW_START
 
-    def on_ack(self, acked_bytes, rtt, now):
+    def on_ack(self):
         """solve the event of receiving an ACK."""
         self.dup_ack_count = 0 #reset dup_ack = 0
 
@@ -33,7 +33,7 @@ class Reno:
             self.window = self.ssthresh
             self.state = RenoState.CONGESTION_AVOIDANCE
 
-    def on_dup_ack(self, now):
+    def on_dup_ack(self):
         """solve the event of receiving a duplicate ACK."""
         if self.state == RenoState.FAST_RECOVERY:
             self.window += MSS
@@ -41,14 +41,14 @@ class Reno:
             #Slow Start or Congestion Avoidance
             self.dup_ack_count += 1
             if self.dup_ack_count == 3:
-                self.ssthresh = int(max(self.window / 2.0, 2 * MSS))
+                self.ssthresh = int(max(self.window / 2, 2 * MSS))
                 self.window = self.ssthresh + 3 * MSS
                 self.state = RenoState.FAST_RECOVERY
 
-    def on_loss(self, now):
+    def on_loss(self):
         """solve the event of packet loss (timeout)."""
 
-        self.ssthresh = int(max(self.window / 2.0, 2 * MSS))
-        self.window = int(1 * MSS)
+        self.ssthresh = int(max(self.window / 2, 2 * MSS))
+        self.window = int(MSS)
         self.dup_ack_count = 0
         self.state = RenoState.SLOW_START
