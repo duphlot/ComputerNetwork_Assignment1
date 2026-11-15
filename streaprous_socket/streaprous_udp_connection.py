@@ -158,9 +158,9 @@ class Connection:
                 self.flow.on_rwnd(segment.window)
                 result = self.sender.on_ack(segment.ack_seq, sack, now)
                 if result.acked_bytes:
-                    self.congestion.on_ack(result.acked_bytes, result.rtt_sample, now)
+                    self.congestion.on_ack()
                 if result.is_dup:
-                    self.congestion.on_dup_ack(now)
+                    self.congestion.on_dup_ack()
                 self.send_pending()
             else:
                 self.receiver.on_segment(segment.seq, segment.payload)
@@ -181,7 +181,7 @@ class Connection:
                     self.readable.notify_all()
                     continue
                 if kind:
-                    self.congestion.on_loss(now)
+                    self.congestion.on_loss()
                 waiting = self.sender.pending or self.sender.unacked
                 if waiting and self.flow.probe_due(now):
                     self.udt_send(make_pkt(self.sender.next_seq, 0))
