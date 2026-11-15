@@ -53,7 +53,7 @@ class Connection:
         with self.lock:
             self.check()
             self.sender.write(data)
-            self.pump()
+            self.send_pending()
 
     def recv(self, max_bytes=65536, timeout=None):
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -96,7 +96,7 @@ class Connection:
         if self.error is not None:
             raise ConnectionError(str(self.error))
 
-    def pump(self):
+    def send_pending(self):
         now = time.monotonic()
         if self.flow.rwnd == 0:
             return
@@ -161,7 +161,7 @@ class Connection:
                     self.congestion.on_ack(result.acked_bytes, result.rtt_sample, now)
                 if result.is_dup:
                     self.congestion.on_dup_ack(now)
-                self.pump()
+                self.send_pending()
             else:
                 self.receiver.on_segment(segment.seq, segment.payload)
                 self.send_ack()
@@ -185,7 +185,7 @@ class Connection:
                 waiting = self.sender.pending or self.sender.unacked
                 if waiting and self.flow.probe_due(now):
                     self.udt_send(make_pkt(self.sender.next_seq, 0))
-                self.pump()
+                self.send_pending()
 
 
 class Listener:
