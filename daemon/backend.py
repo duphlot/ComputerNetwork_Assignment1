@@ -60,6 +60,8 @@ from streaprous_socket.streaprous_raw_connection import (
     close_connection,
     DEFAULT_INTERFACE_NAME
 )
+#Import udp connection
+from streaprous_socket.streaprous_udp_connection import Listener
 
 import selectors
 sel = selectors.DefaultSelector()
@@ -83,6 +85,15 @@ def handle_client(ip, port, conn, addr, routes):
 
     # Handle client
     daemon.handle_client(conn, addr, routes)
+
+#Handle client using udp connection
+def handle_client_udp(ip, port, conn, addr, routes):
+    """
+    Handle client connection using streaprous UDP connection.
+    """
+    print("[Backend] Invoke handle_client_udp accepted connection from {}".format(addr))
+    daemon = HttpAdapter(ip, port, conn, addr, routes)
+    daemon.handle_client_udp(conn, addr, routes)
 
 
 # Callback for handling new client (itself run in sync mode)
@@ -235,6 +246,40 @@ def run_backend(ip, port, routes, interface=None):
     except Exception as e:
       print("Error: {}".format(e))
 
+#Run backend using udp connection
+def run_backend_udp(ip, port, routes={}):
+    """
+    Starts the backend server using streaprous UDP Listener.
+    Each client connection is handled in a separate thread.
+    """
+    print("[Backend] run_backend_udp with routes={}".format(routes))
+    server = Listener(ip, port)
+
+    try:
+        print("[Backend] UDP Listening on {}:{}".format(ip, port))
+        while True:
+            accepted = server.accept()
+            if accepted is None:
+                continue
+
+            conn, addr = accepted
+            print("[Backend] Accepted UDP connection from {}:{}".format(addr[0], addr[1]))
+
+            # create multi thread to handle client using udp connection
+            client_thread = threading.Thread(
+                target=handle_client_udp,
+                args=(ip, port, conn, addr, routes),
+                daemon=True
+            )
+            client_thread.start()
+    except socket.error as e:
+        print("Socket error: {}".format(e))
+    except PermissionError:
+        print("Permission error: Sockets require root privileges (sudo)")
+    except Exception as e:
+        print("Error: {}".format(e))
+    finally:
+        server.close()
 
 def run_backend_standard(ip, port, routes):
     """
@@ -291,7 +336,7 @@ def run_backend_standard(ip, port, routes):
     except Exception as e:
       print("Error: {}".format(e))
 
-def create_backend(ip, port, routes={}, interface=None):
+def create_backend(ip, port, routes={}, interface=None, use_udp=True):
     """
     Entry point for creating and running the backend server.
 
@@ -300,5 +345,7 @@ def create_backend(ip, port, routes={}, interface=None):
     :param routes (dict, optional): Dictionary of route handlers. Defaults to empty dict.
     :param interface (str, optional): Network interface to bind to. Defaults to platform default.
     """
-
-    run_backend(ip, port, routes, interface)
+    if use_udp:
+        run_backend_udp(ip, port, routes)
+    else:
+        run_backend(ip, port, routes, interface)

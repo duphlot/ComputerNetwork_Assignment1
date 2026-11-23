@@ -27,6 +27,7 @@ Requirement:
 - dictionary: :class: `CaseInsensitiveDict <CaseInsensitiveDict>` for managing headers and cookies.
 
 """
+from streaprous_socket.streaprous_udp_connection import Connection
 import socket
 import threading
 import zlib
@@ -77,7 +78,41 @@ def forward_request(host, port, request):
             "\r\n"
             "404 Not Found"
         ).encode('utf-8')
+#proxy using udp connection
+def forward_request_udp(host, port, request, stream_id=0):
+    """
+    Forwards an HTTP request to a UDP backend server and retrieves the response.
+    """
+    # local_addr=("0.0.0.0", 0) để hệ điều hành tự cấp 1 port trống bất kỳ
+    backend = Connection(local_addr=("0.0.0.0", 0), peer_addr=(host, port))
 
+    try:
+        backend.send(stream_id, request.encode("utf-8"))
+        backend.flush(timeout=5.0)
+
+        response = b""
+        while True:
+            # Đặt timeout để tránh treo thread nếu backend gửi xong hoặc bị lỗi
+            chunk = backend.recv(stream_id, timeout=2.0)
+            if not chunk:
+                break
+            response += chunk
+
+        if not response:
+            raise socket.error("Empty response from UDP backend")
+        return response
+    except Exception as e:
+        print("[Proxy-UDP] Socket error: {}".format(e))
+        return (
+            "HTTP/1.1 404 Not Found\r\n"
+            "Content-Type: text/plain\r\n"
+            "Content-Length: 13\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+            "404 Not Found"
+        ).encode("utf-8")
+    finally:
+        backend.close()
 
 def resolve_routing_policy(hostname, routes, client_ip=''):
     """
@@ -124,7 +159,7 @@ def resolve_routing_policy(hostname, routes, client_ip=''):
 
     return proxy_host, proxy_port
 
-def handle_client(ip, port, conn, addr, routes):
+def handle_client(ip, port, conn, addr, routes, use_udp=True):
     """
     Handles an individual client connection by parsing the request,
     determining the target backend, and forwarding the request.
@@ -162,7 +197,10 @@ def handle_client(ip, port, conn, addr, routes):
 
     if resolved_host:
         print("[Proxy] Host name {} is forwarded to {}:{}".format(hostname,resolved_host, resolved_port))
-        response = forward_request(resolved_host, resolved_port, request)
+        if use_udp:
+            response = forward_request_udp(resolved_host, resolved_port, request)
+        else:
+            response = forward_request(resolved_host, resolved_port, request)
     else:
         response = (
             "HTTP/1.1 404 Not Found\r\n"
