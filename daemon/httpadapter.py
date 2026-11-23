@@ -219,20 +219,16 @@ class HttpAdapter:
         """
         Handle an incoming client connection using streaprous UDP connection.
         """
-        self.conn = conn
-        self.connaddr = addr
+        self.conn = conn 
+        self.connaddr = addr  
         req = self.request
         resp = self.response
-
-        print("[HttpAdapter] Invoke handle_client_udp connection {}".format(addr))
-
-        # Nhận dữ liệu từ stream_id (blocking cho đến khi có data)
+        print("[HttpAdapter] Invoke handle_client_udp connection {}".format(addr))  
         data = conn.recv(stream_id)
         if not data:
             print("[HttpAdapter] No data received or UDP connection closed")
             conn.close()
-            return
-
+            return 
         msg = data.decode("utf-8")
         req.prepare(msg, routes)
         user = self.authenticate(req)
@@ -240,15 +236,12 @@ class HttpAdapter:
         if guard_response is not None:
             response = guard_response
         elif req.hook:
-            # TODO: handle for App hook here
             response = self.run_hook(req, user)
         else:
             response = resp.build_response(req)
             
         response = response if isinstance(response, bytes) else response.encode("utf-8")
         print(f"[HttpAdapter] HTTP Response ({len(response)} bytes): {response[:200]}")
-        
-        # Gửi phản hồi qua UDP stream, đợi gửi xong hết (flush) rồi mới đóng
         conn.send(stream_id, response)
         conn.flush(timeout=5.0)
         conn.close()

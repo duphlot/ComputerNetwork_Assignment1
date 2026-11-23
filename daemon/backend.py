@@ -254,18 +254,14 @@ def run_backend_udp(ip, port, routes={}):
     """
     print("[Backend] run_backend_udp with routes={}".format(routes))
     server = Listener(ip, port)
-
     try:
         print("[Backend] UDP Listening on {}:{}".format(ip, port))
         while True:
             accepted = server.accept()
             if accepted is None:
                 continue
-
             conn, addr = accepted
             print("[Backend] Accepted UDP connection from {}:{}".format(addr[0], addr[1]))
-
-            # create multi thread to handle client using udp connection
             client_thread = threading.Thread(
                 target=handle_client_udp,
                 args=(ip, port, conn, addr, routes),
