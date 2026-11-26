@@ -58,6 +58,7 @@ from streaprous_socket.streaprous_raw_connection import (
     run_conn_recv,
     run_conn_send,
     close_connection,
+    CONNECTION_TIMEOUT,
     DEFAULT_INTERFACE_NAME
 )
 
@@ -275,7 +276,12 @@ def run_backend_standard(ip, port, routes):
 
         while True:
             # Accept connection
-            conn, addr = server.accept()
+            try:
+                conn, addr = server.accept()
+            except ConnectionError as error:
+                print("[Backend] Client left before being accepted:", error)
+                continue
+            conn.settimeout(CONNECTION_TIMEOUT)
             print("[Backend] Accepted connection from {}:{}".format(addr[0], addr[1]))
             
             # Handle client in a separate thread

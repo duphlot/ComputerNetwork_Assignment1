@@ -198,7 +198,7 @@ class Peer:
         with self.lock:
             if (ip, port) not in table:
                 sock = socket.create_connection((ip, port), timeout=POLL_SECONDS)
-                sock.settimeout(None)
+                sock.settimeout(REPLY_WAIT)
                 table[(ip, port)] = sock
             return table[(ip, port)]
 

@@ -29,6 +29,7 @@ import asyncio
 import inspect
 import json
 import time
+import socket
 
 # Import streaprous raw connection functions
 from streaprous_socket.streaprous_raw_connection import (
@@ -123,35 +124,43 @@ class HttpAdapter:
         # Response handler
         resp = self.response
 
-        # Handle the request
-        msg = conn.recv(1024).decode()
-        msg = self.complete_request(
-            msg, lambda: conn.recv(1024).decode(errors="replace")
-        )
-        req.prepare(msg, routes)
-        user = self.authenticate(req)
-        guard_response = self.guard(req, user)
-        print("[HttpAdapter] Invoke handle_client connection {}".format(addr))
-
-        # Handle request hook
-        response = b""
         try:
-            if req.hook:
-                response = b""
-                response = self.run_hook(req, user)
-            else:
-                # Build response
-                response = resp.build_response(req)
-        except Exception as e:
-            print("[HttpAdapter] Error building response: {}".format(e))
-            response = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"
+            # Handle the request
+            msg = conn.recv(1024).decode()
+            if not msg:
+                return
+            msg = self.complete_request(
+                msg, lambda: conn.recv(1024).decode(errors="replace")
+            )
+            req.prepare(msg, routes)
+            user = self.authenticate(req)
+            guard_response = self.guard(req, user)
+            print("[HttpAdapter] Invoke handle_client connection {}".format(addr))
 
-        #print("[HttpAdapter] Response content {}".format(response))
-        if guard_response is not None:
-            response = guard_response
+            # Handle request hook
+            response = b""
+            try:
+                if req.hook:
+                    response = b""
+                    response = self.run_hook(req, user)
+                else:
+                    # Build response
+                    response = resp.build_response(req)
+            except Exception as e:
+                print("[HttpAdapter] Error building response: {}".format(e))
+                response = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"
 
-        conn.sendall(response)
-        conn.close()
+            #print("[HttpAdapter] Response content {}".format(response))
+            if guard_response is not None:
+                response = guard_response
+
+            conn.sendall(response)
+        except socket.timeout:
+            print("[HttpAdapter] Client timed out:", addr)
+        except OSError as error:
+            print("[HttpAdapter] Client connection error:", addr, error)
+        finally:
+            conn.close()
 
     def handle_client_raw(self, raw_socket, conn_info, routes):
         """
@@ -172,47 +181,50 @@ class HttpAdapter:
 
         print("[HttpAdapter] Invoke handle_client_raw for {}:{}".format(conn_info.client_ip, conn_info.client_port))
 
-        # Receive data using streaprous raw connection
-        data = run_conn_recv(raw_socket, conn_info)
-        
-        if not data:
-            print("[HttpAdapter] No data received or connection closed")
-            return
+        try:
+            # Receive data using streaprous raw connection
+            data = run_conn_recv(raw_socket, conn_info)
+            if not data:
+                print("[HttpAdapter] No data received or connection closed")
+                return
 
-        # Prepare request
-        msg = data.decode("utf-8")
-        msg = self.complete_request(
-            msg,
-            lambda: (run_conn_recv(raw_socket, conn_info) or b"").decode(
-                "utf-8", errors="replace"
-            ),
-        )
-        req.prepare(msg, routes)
-        user = self.authenticate(req)
-        guard_response = self.guard(req, user)
-        
-        # Handle request hook
-        if req.hook:
-            response = ""
-            response = self.run_hook(req, user)
-        else:
-            # Build response - returns bytes
-            response = resp.build_response(req)
-        
-        if guard_response is not None:
-            response = guard_response
+            # Prepare request
+            msg = data.decode("utf-8")
+            msg = self.complete_request(
+                msg,
+                lambda: (run_conn_recv(raw_socket, conn_info) or b"").decode(
+                    "utf-8", errors="replace"
+                ),
+            )
+            req.prepare(msg, routes)
+            user = self.authenticate(req)
+            guard_response = self.guard(req, user)
 
-        # Send response using streaprous raw connection
-        response = response if isinstance(response, bytes) else response.encode("utf-8")
-        print(f"[HttpAdapter] HTTP Response ({len(response)} bytes): {response[:200]}")
-        run_conn_send(raw_socket, conn_info, response)
-        
-        # Wait longer to ensure response is transmitted, client processes it, and sends ACK
-        import time
-        time.sleep(5.0)
-        
-        # Close connection with FIN packet
-        close_connection(raw_socket, conn_info)
+            # Handle request hook
+            if req.hook:
+                response = ""
+                response = self.run_hook(req, user)
+            else:
+                # Build response - returns bytes
+                response = resp.build_response(req)
+
+            if guard_response is not None:
+                response = guard_response
+
+            # Send response using streaprous raw connection
+            response = response if isinstance(response, bytes) else response.encode("utf-8")
+            print(f"[HttpAdapter] HTTP Response ({len(response)} bytes): {response[:200]}")
+            if run_conn_send(raw_socket, conn_info, response) < 0:
+                return
+
+            # Wait longer to ensure response is transmitted, client processes it, and sends ACK
+            import time
+            time.sleep(5.0)
+        except OSError as error:
+            print("[HttpAdapter] Client connection error:", self.connaddr, error)
+        finally:
+            # Close connection with FIN packet
+            close_connection(raw_socket, conn_info)
 
     def complete_request(self, msg, read_more):
         while True:
@@ -222,7 +234,7 @@ class HttpAdapter:
                 return msg
             chunk = read_more()
             if not chunk:
-                return msg
+                raise ConnectionError("client closed before request was complete")
             msg += chunk
 
     def body_length(self, head):
