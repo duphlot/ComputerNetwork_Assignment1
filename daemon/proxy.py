@@ -79,6 +79,7 @@ def forward_request(host, port, request):
         ).encode('utf-8')
 
 
+# def resolve_routing_policy(hostname, routes):
 def resolve_routing_policy(hostname, routes, client_ip=''):
     """
     Handles an routing policy to return the matching proxy_pass.
@@ -154,6 +155,7 @@ def handle_client(ip, port, conn, addr, routes):
 
     # Resolve the matching destination in routes and need conver port
     # to integer value
+    # resolved_host, resolved_port = resolve_routing_policy(hostname, routes)
     resolved_host, resolved_port = resolve_routing_policy(hostname, routes, addr[0])
     try:
         resolved_port = int(resolved_port)
@@ -198,6 +200,11 @@ def run_proxy(ip, port, routes):
         print("[Proxy] Listening on IP {} port {}".format(ip,port))
         while True:
             conn, addr = proxy.accept()
+            #
+            #  TODO: implement the step of the client incomping connection
+            #        using multi-thread programming with the
+            #        provided handle_client routine
+            #
             threading.Thread(
                 target=handle_client,
                 args=(ip, port, conn, addr, routes),

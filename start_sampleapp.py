@@ -44,4 +44,5 @@ if __name__ == "__main__":
     port = args.server_port
 
     # Prepare and launch the RESTful application
+    # create_sampleapp(ip, port)
     create_sampleapp(ip, port, args.tracker)

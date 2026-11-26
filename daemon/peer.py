@@ -1,12 +1,17 @@
 import base64
 import json
 import os
+import random
 import re
-import socket
 import struct
 import threading
 import time
 from urllib.parse import parse_qs
+
+from streaprous_socket.streaprous_raw_connection import (
+    accept, close_connection, connect as raw_connect, create_raw_socket,
+    run_conn_recv, run_conn_send,
+)
 
 from . import chat
 from .chat import ChatError, parse_address, parse_json, valid_channel
@@ -21,9 +26,7 @@ LENGTH = struct.Struct("!I")
 MAX_FRAME = 65536
 MAX_FILE = 100 * 1024 * 1024
 MAX_UPLOAD = 2 * 1024 * 1024
-REPLY_WAIT = 60
 NAME_WAIT = 30
-POLL_SECONDS = 1
 SHARE_DIR = os.path.join(BASE_DIR, "share")
 DOWNLOAD_DIR = os.path.join(BASE_DIR, "downloads")
 
@@ -66,12 +69,9 @@ def check_text(text):
 class Peer:
     def __init__(self, username, host="0.0.0.0", port=0):
         self.username = username
-        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.listener.bind((host, port))
-        self.listener.listen()
-        self.listener.settimeout(POLL_SECONDS)
-        self.port = self.listener.getsockname()[1]
+        self.raw = create_raw_socket()
+        self.host = host
+        self.port = port or random.randint(40000, 40999)
         self.lock = threading.Lock()
         self.chat_lock = threading.Lock()
         self.links = {}
@@ -90,34 +90,27 @@ class Peer:
 
     def close(self):
         self.running = False
-        self.listener.close()
         with self.lock:
             links = list(self.links.values()) + list(self.file_links.values())
         for link in links:
-            link.close()
+            close_connection(self.raw, link)
 
     def accept_loop(self):
         while self.running:
-            try:
-                sock, addr = self.listener.accept()
-            except socket.timeout:
+            link = accept(self.raw, self.host, self.port)
+            if link is None:
                 continue
-            except OSError:
-                return
+            addr = (link.client_ip, link.client_port)
             threading.Thread(
-                target=self.read_peer, args=(sock, addr), daemon=True
+                target=self.read_peer, args=(link, addr), daemon=True
             ).start()
 
     def read_peer(self, connection, addr):
         deframer = Deframer()
         receiver = None
-        connection.settimeout(POLL_SECONDS)
         try:
             while self.running:
-                try:
-                    data = connection.recv(65536)
-                except socket.timeout:
-                    continue
+                data = run_conn_recv(self.raw, connection)
                 if not data:
                     return
                 for body in deframer.feed(data):
@@ -132,11 +125,15 @@ class Peer:
                             struct.error):
                         reply = make_json_frame(ERROR, {"reason": "bad frame"})
                     if reply is not None:
-                        connection.sendall(reply)
+                        self.send(connection, reply)
         except (ValueError, OSError):
             pass
         finally:
-            connection.close()
+            close_connection(self.raw, connection)
+
+    def send(self, connection, data):
+        if run_conn_send(self.raw, connection, data) != len(data):
+            raise ConnectionError("send failed")
 
     def file_receiver(self, addr):
         sender = None
@@ -197,9 +194,7 @@ class Peer:
         table = self.file_links if files else self.links
         with self.lock:
             if (ip, port) not in table:
-                sock = socket.create_connection((ip, port), timeout=POLL_SECONDS)
-                sock.settimeout(None)
-                table[(ip, port)] = sock
+                table[(ip, port)] = raw_connect(self.raw, ip, port)
             return table[(ip, port)]
 
     def drop(self, ip, port, files=False):
@@ -207,12 +202,12 @@ class Peer:
         with self.lock:
             link = table.pop((ip, port), None)
         if link is not None:
-            link.close()
+            close_connection(self.raw, link)
 
     def deliver(self, ip, port, message):
         try:
             with self.chat_lock:
-                self.link(ip, port).sendall(frame(message))
+                self.send(self.link(ip, port), frame(message))
         except (ConnectionError, OSError):
             self.drop(ip, port)
             return False
@@ -299,20 +294,13 @@ class Peer:
             with gate:
                 try:
                     link = self.link(ip, port, files=True)
-                    link.sendall(frame(self.hello()))
+                    self.send(link, frame(self.hello()))
                     for count, data in enumerate(file_to_frames(path, tid)):
-                        link.sendall(data)
+                        self.send(link, data)
                         entry["done"] = min(count, entry["total"])
                     deframer = Deframer()
-                    link.settimeout(POLL_SECONDS)
-                    end = time.monotonic() + REPLY_WAIT
                     while entry["state"] == "sending":
-                        if time.monotonic() > end:
-                            raise ConnectionError("no reply from peer")
-                        try:
-                            data = link.recv(65536)
-                        except socket.timeout:
-                            continue
+                        data = run_conn_recv(self.raw, link)
                         if not data:
                             raise ConnectionError("peer closed")
                         for body in deframer.feed(data):
@@ -336,6 +324,7 @@ class Peer:
                                             self.username, channel, notice,
                                             False, name,
                                         )
+                    self.drop(ip, port, files=True)
                 except (ConnectionError, OSError, ValueError) as error:
                     self.drop(ip, port, files=True)
                     entry["state"] = "failed"

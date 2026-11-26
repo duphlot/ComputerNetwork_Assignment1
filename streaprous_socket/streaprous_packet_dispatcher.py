@@ -37,6 +37,7 @@ _current_raw_socket = None
 
 
 _SYN_KEY = ("SYN", None)
+_listen_ports = set()
 
 def _packet_dispatcher(s, listen_port):
     global _packet_dispatcher_running
@@ -57,12 +58,13 @@ def _packet_dispatcher(s, listen_port):
             src_port, dest_port = struct.unpack('!HH', tcp[:4])
 
             # Verify the received packet matching the listen port
-            if dest_port != listen_port:   
+            # if dest_port != listen_port:   
+            if dest_port not in _listen_ports:
                 continue
             flags = tcp[13]
             is_syn = (flags & 0x02) and not (flags & 0x10)
             is_ack = (flags & 0x10)
-            key = (socket.inet_ntoa(packet[12:16]), src_port)
+            key = (socket.inet_ntoa(packet[12:16]), src_port, dest_port)
 
             # Concurrently handle multiple packets
             with _packet_dispatcher_lock:
@@ -74,7 +76,8 @@ def _packet_dispatcher(s, listen_port):
                     print(f"[Sock_dispatcher] Route packet to existing queue for {key} (flags=0x{flags:02x}, SYN={is_syn}, ACK={is_ack})")
                 elif is_syn:
                     # Non-established connection with syn handshaking
-                    target = _packet_queues.setdefault(_SYN_KEY, queue.Queue(maxsize=100))
+                    # target = _packet_queues.setdefault(_SYN_KEY, queue.Queue(maxsize=100))
+                    target = _packet_queues.setdefault((_SYN_KEY[0], dest_port), queue.Queue(maxsize=100))
                     print(f"[Sock_dispatcher] Route SYN packet to SYN queue for {key}")
                 else:
                     # No-managed packet will be dropped
@@ -99,6 +102,7 @@ def start_packet_dispatcher(s: socket.socket, listen_port: int):
 
     # Concurrently handle multiple connections
     with _packet_dispatcher_lock:
+        _listen_ports.add(listen_port)
         if _packet_dispatcher_running:
             return
         _packet_dispatcher_running = True

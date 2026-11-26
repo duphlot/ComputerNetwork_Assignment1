@@ -119,6 +119,15 @@ class Request():
         print("[Request] {} path {} version {}".format(self.method, self.path, self.version))
 
 
+        #
+        # TODO:  Parse headers and body 
+        # with self.fetch_headers_body(request)
+        # and self.prepare_headers(self._raw_headers)
+        #
+
+        # self._raw_headers = ... 
+        # self._raw_body =...
+        # self.headers = ...
         self._raw_headers, self._raw_body = self.fetch_headers_body(request)
         self.body = self._raw_body
         self.headers = self.prepare_headers(self._raw_headers)
@@ -144,6 +153,9 @@ class Request():
             #
 
         cookies = self.headers.get('cookie', '')
+            #
+            #  TODO: implement the cookie function here
+            #        by parsing the header            #
         self.cookies = self.parse_cookies(cookies)
         self.prepare_auth(self.headers.get('authorization'))
 
@@ -181,6 +193,10 @@ class Request():
 
 
     def prepare_auth(self, auth, url=""):
+        #
+        # TODO prepare the request authentication
+        #
+	# self.auth = ...
         self.auth = None
         scheme, _, encoded = (auth or "").partition(" ")
         if scheme.lower() != "basic":

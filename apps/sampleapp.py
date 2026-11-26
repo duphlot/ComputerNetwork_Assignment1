@@ -259,6 +259,7 @@ def download_file(headers, body):
 def file_status(headers, body):
     return chat.handle(peer.file_status, headers["x-user"])
 
+# def create_sampleapp(ip, port):
 def create_sampleapp(ip, port, tracker="127.0.0.1:8000"):
     host, _, tracker_port = tracker.rpartition(":")
     uplink.address = (host, int(tracker_port))

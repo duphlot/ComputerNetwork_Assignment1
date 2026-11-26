@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 import queue
+import random
 from collections import namedtuple
 import netifaces
 
@@ -427,7 +428,8 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
     try:
         while True:
             # Get packet from dispatcher queue (for SYN packets)
-            syn_q = get_packet_queue(_SYN_KEY)
+            # syn_q = get_packet_queue(_SYN_KEY)
+            syn_q = get_packet_queue((_SYN_KEY[0], listen_port))
             try:
                 packet, addr = syn_q.get(timeout=1.0)
                 print(f"[Streap_raw] accept: Got packet from SYN queue")
@@ -461,7 +463,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
             # Build client_key from client IP and client port
             client_ip = socket.inet_ntoa(packet[12:16])
             client_port = src_port
-            client_key = (client_ip, client_port)
+            client_key = (client_ip, client_port, listen_port)
             print(f"\n[Streap_raw] accept: Receiv packet from Client ({client_ip}:{client_port}) (Seq={pkt_seq}, SYN={syn_flag}, ACK={ack_flag})")
 
             # Create queue for each connection associated 
@@ -484,6 +486,8 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                     )
                 session = connections[client_key]
 
+            if session.state == "ESTABLISHED" and session.recv_base == pkt_seq + 1:
+                continue
                         
             # Perform 3 handshake step
             # STEP 1: Obtain client SYN 
@@ -537,6 +541,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                         print(f"[Streap_raw] accept: Got packet from per-connection queue for {client_ip}:{client_port}")
                     except queue.Empty:
                         print(f"[Streap_raw] accept: Per-connection queue empty for {client_ip}:{client_port}, waiting...")
+                        s.sendto(full_packet, (client_ip, 0))
                         continue
 
                     # Extract IP Header Length
@@ -581,7 +586,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                                 expected_final_ack=session.expected_final_ack,
                                 last_activity=time.time()
                             )
-                            connections[client_key] = carry_tcp_fields(connections[client_key], session, send_base=pkt_ack, recv_base=pkt_seq)
+                            connections[client_key] = carry_tcp_fields(connections[client_key], session, send_base=pkt_ack, recv_base=session.client_seq + 1)
                             session = connections[client_key]
 
                         # Clear handshake in progress flag
@@ -624,7 +629,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                         expected_final_ack=session.expected_final_ack,
                         last_activity=time.time()
                     )
-                    connections[client_key] = carry_tcp_fields(connections[client_key], session, send_base=pkt_ack, recv_base=pkt_seq)
+                    connections[client_key] = carry_tcp_fields(connections[client_key], session, send_base=pkt_ack, recv_base=session.client_seq + 1)
                     session = connections[client_key]
 
                 # Clear handshake in progress flag
@@ -644,6 +649,42 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
         raise
 
 
+def connect(s: socket.socket, remote_ip: str, remote_port: int) -> conn_struct:
+    local_ip = get_interface_ip()
+    local_port = random.randint(41000, 41999)
+    start_packet_dispatcher(s, local_port)
+    client_key = (remote_ip, remote_port, local_port)
+    q = get_packet_queue(client_key)
+    syn = build_tcp_packet(local_ip, remote_ip, local_port, remote_port, seq=1000, ack_seq=0, syn=1)
+    syn_header = build_ip_header(local_ip, remote_ip, socket.IPPROTO_TCP, len(syn))
+
+    for _ in range(12):
+        s.sendto(syn_header + syn, (remote_ip, 0))
+        try:
+            packet, addr = q.get(timeout=1.0)
+        except queue.Empty:
+            continue
+
+        tcph = struct.unpack('!HHLLBBHHH', packet[(packet[0] & 0x0F) * 4:][:20])
+        if tcph[5] & 0x12 != 0x12:
+            continue
+
+        ack = build_tcp_packet(local_ip, remote_ip, local_port, remote_port,
+                               seq=1001, ack_seq=tcph[2] + 1, ack=1)
+        ip_header = build_ip_header(local_ip, remote_ip, socket.IPPROTO_TCP, len(ack))
+        s.sendto(ip_header + ack, (remote_ip, 0))
+
+        session = conn_struct(remote_ip, remote_port, local_ip, local_port, "ESTABLISHED",
+                              1001, tcph[2] + 1, 0, time.time(),
+                              send_base=1001, recv_base=tcph[2] + 1, **new_tcp_fields())
+        with connections_lock:
+            connections[client_key] = session
+        return session
+
+    remove_packet_queue(client_key)
+    raise ConnectionError("no SYN-ACK from {}:{}".format(remote_ip, remote_port))
+
+
 def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
     """
     Receive data on an established connection using raw sockets.
@@ -659,7 +700,7 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
     """
     client_ip = conn_info.client_ip
     client_port = conn_info.client_port
-    client_key = (client_ip, client_port)
+    client_key = (client_ip, client_port, conn_info.server_port)
     listen_ip = conn_info.server_ip
     listen_port = conn_info.server_port
     
@@ -768,6 +809,8 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
                     window = 5840
                     app_payload = state.receiver.read(window)
 
+                    # Send ACK for received data IMMEDIATELY (fast path)
+                    # next_ack = pkt_seq + len(app_payload)
                     next_ack = state.recv_base + state.receiver.ack()
                     
                     ack_packet = build_tcp_packet(session.server_ip, client_ip, listen_port, client_port,
@@ -795,6 +838,7 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
                 with connections_lock:
                     if client_key in connections:
                         connections[client_key] = session._replace(
+                            # server_seq=pkt_ack,
                             server_seq=max(session.server_seq, pkt_ack),
                             last_activity=time.time()
                         )
@@ -821,7 +865,7 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
     """
     client_ip = conn_info.client_ip
     client_port = conn_info.client_port
-    client_key = (client_ip, client_port)
+    client_key = (client_ip, client_port, conn_info.server_port)
     listen_ip = conn_info.server_ip
     listen_port = conn_info.server_port
     
@@ -832,6 +876,10 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
         session = connections[client_key]
     
     try:
+        # bytes_sent = send_tcp_data_segment(
+        #     s, listen_ip, client_ip, listen_port, client_port,
+        #     seq=session.server_seq, ack_seq=session.client_seq, payload=payload
+        # )
         state = conn_info
         packets = get_packet_queue(client_key)
         sender: SelectiveRepeatSender = state.sender
@@ -920,7 +968,7 @@ def close_connection(s: socket.socket, conn_info: conn_struct):
     """Close a specific connection by sending FIN and removing from connection table."""
     client_ip = conn_info.client_ip
     client_port = conn_info.client_port
-    client_key = (client_ip, client_port)
+    client_key = (client_ip, client_port, conn_info.server_port)
     listen_ip = conn_info.server_ip
     listen_port = conn_info.server_port
     
