@@ -55,6 +55,23 @@ def channels(headers, body):
 def join_channel(headers, body):
     return chat.handle(chat.join_channel, headers["x-user"], body)
 
+@app.route('/send-message', methods=['POST'])
+@auth.login_required
+def send_message(headers, body):
+    return chat.handle(chat.post_message, headers["x-user"], body)
+
+@app.route('/get-messages', methods=['GET'])
+@auth.login_required
+def get_messages(headers, body):
+    return chat.handle(
+        chat.get_messages, headers["x-user"], headers.get("x-query")
+    )
+
+@app.route('/notifications', methods=['GET'])
+@auth.login_required
+def notifications(headers, body):
+    return chat.handle(chat.notifications, headers["x-user"])
+
 @app.route('/remove-list', methods=['POST'])
 @auth.login_required
 def remove_list(headers, body):

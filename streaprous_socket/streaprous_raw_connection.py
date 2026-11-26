@@ -888,14 +888,14 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
                         result = sender.on_ack(tcph[3] - state.send_base, [], now)
 
                         if result.acked_bytes:
-                            state.reno.on_ack(result.acked_bytes, result.rtt_sample, now)
+                            state.reno.on_ack()
 
                         if result.is_dup and not has_data:
-                            state.reno.on_dup_ack(now)
+                            state.reno.on_dup_ack()
 
-            if sender.on_timeout(now):
+            if sender.timeout(now):
 
-                state.reno.on_loss(now)
+                state.reno.on_loss()
 
         bytes_sent = len(payload)
         

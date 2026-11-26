@@ -1,6 +1,6 @@
 import unittest
 
-from streaprous_socket.streaprous_packet import MAX_SACK_BLOCKS, MSS
+from streaprous_socket.streaprous_reliability import MAX_SACK_BLOCKS, MSS
 from streaprous_socket.streaprous_reliability import (
     LOSS_TIMEOUT,
     SelectiveRepeatReceiver,
@@ -99,9 +99,9 @@ class TestSelectiveRepeatSender(unittest.TestCase):
         self.assertAlmostEqual(result.rtt_sample, 0.2)
         self.assertEqual(s.bytes_in_flight(), 1180)
         self.assertEqual(s.send_base, 1180)
-        self.assertEqual(s.on_timeout(10.9), None)
+        self.assertEqual(s.timeout(10.9), None)
         self.assertEqual(s.next_segments(3000, 10.9), [])
-        self.assertEqual(s.on_timeout(11.01), LOSS_TIMEOUT)
+        self.assertEqual(s.timeout(11.01), LOSS_TIMEOUT)
         self.assertEqual(s.next_timeout(), None)
         self.assertEqual(s.next_segments(1180, 11.01), [(1180, b"b" * 1180)])
         self.assertEqual(s.on_ack(3000, [], 11.1).acked_bytes, 1180)
@@ -112,7 +112,7 @@ class TestSelectiveRepeatSender(unittest.TestCase):
         s = SelectiveRepeatSender()
         s.write(b"x" * 1180)
         s.next_segments(1180, 0)
-        self.assertEqual(s.on_timeout(1), LOSS_TIMEOUT)
+        self.assertEqual(s.timeout(1), LOSS_TIMEOUT)
         self.assertEqual(s.next_segments(100, 1), [(0, b"x" * 100)])
         self.assertEqual(s.bytes_in_flight(), 1180)
         self.assertEqual(s.unacked[100]["data"], b"x" * 1080)
@@ -124,17 +124,17 @@ class TestSelectiveRepeatSender(unittest.TestCase):
         s = SelectiveRepeatSender(max_retries=2)
         s.write(b"x" * 10)
         s.next_segments(10, 0)
-        self.assertEqual(s.on_timeout(1), LOSS_TIMEOUT)
+        self.assertEqual(s.timeout(1), LOSS_TIMEOUT)
         self.assertEqual(s.next_segments(0, 1), [])
         self.assertEqual(s.next_timeout(), None)
         self.assertEqual(s.next_segments(10, 1), [(0, b"x" * 10)])
-        self.assertIsNone(s.on_timeout(2))
-        self.assertEqual(s.on_timeout(3), LOSS_TIMEOUT)
+        self.assertIsNone(s.timeout(2))
+        self.assertEqual(s.timeout(3), LOSS_TIMEOUT)
         self.assertEqual(s.next_segments(10, 3), [(0, b"x" * 10)])
         self.assertEqual(s.next_timeout(), 7)
-        self.assertIsNone(s.on_timeout(6))
+        self.assertIsNone(s.timeout(6))
         with self.assertRaises(TimeoutError):
-            s.on_timeout(7)
+            s.timeout(7)
 
     def test_exponential_rto_backoff_cap(self):
         s = SelectiveRepeatSender(max_retries=7)
@@ -142,7 +142,7 @@ class TestSelectiveRepeatSender(unittest.TestCase):
         s.next_segments(1, 0)
         for expected_rto in (2, 4, 8, 16, 32, 60, 60):
             deadline = s.next_timeout()
-            self.assertEqual(s.on_timeout(deadline), LOSS_TIMEOUT)
+            self.assertEqual(s.timeout(deadline), LOSS_TIMEOUT)
             self.assertEqual(s.next_segments(1, deadline), [(0, b"x")])
             self.assertAlmostEqual(s.next_timeout() - deadline, expected_rto)
 
@@ -237,7 +237,7 @@ class TestSelectiveRepeatIntegration(unittest.TestCase):
         result = s.on_ack(r.ack(), r.sack_blocks(), 10.1)
         self.assertEqual(result.acked_bytes, 1820)
         self.assertEqual(s.bytes_in_flight(), 1180)
-        self.assertEqual(s.on_timeout(11), LOSS_TIMEOUT)
+        self.assertEqual(s.timeout(11), LOSS_TIMEOUT)
         self.assertEqual(s.next_segments(1180, 11), [b])
         r.on_segment(*b)
         self.assertEqual(r.ack(), 3000)
@@ -260,7 +260,7 @@ class TestSelectiveRepeatIntegration(unittest.TestCase):
         self.assertEqual(r.ack(), 0)
         self.assertEqual(r.sack_blocks(), [(MSS, 4 * MSS)])
         self.assertEqual(s.bytes_in_flight(), MSS)
-        self.assertIsNone(s.on_timeout(0.3))
+        self.assertIsNone(s.timeout(0.3))
         self.assertEqual(s.next_segments(MSS, 0.3), [a])
         self.assertEqual(s.unacked[0]["backoff"], 0)
         r.on_segment(*a)
@@ -282,7 +282,7 @@ class TestSelectiveRepeatIntegration(unittest.TestCase):
         self.assertEqual(r.rwnd(), MSS)
         self.assertEqual(s.bytes_in_flight(), MSS)
         self.assertEqual(s.next_segments(0, 0.2), [])
-        self.assertEqual(s.on_timeout(1), LOSS_TIMEOUT)
+        self.assertEqual(s.timeout(1), LOSS_TIMEOUT)
         self.assertEqual(s.next_segments(MSS, 1), [a])
         r.on_segment(*a)
         self.assertEqual(r.rwnd(), 0)
