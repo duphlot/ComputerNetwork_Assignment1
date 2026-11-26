@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import os
 import re
@@ -7,6 +8,8 @@ import struct
 import threading
 import time
 from urllib.parse import parse_qs
+
+from cryptography.fernet import Fernet, InvalidToken
 
 from . import chat
 from .chat import ChatError, parse_address, parse_json, valid_channel
@@ -31,9 +34,38 @@ nodes = {}
 node_lock = threading.Lock()
 
 
+def get_key():
+    password = os.environ.get("STREAPROUS_KEY")
+    if password is None:
+        password = "demo-key"
+    elif password == "":
+        password = "demo-key"
+    # Fernet need key 32 byte in base64
+    key = hashlib.sha256(password.encode("utf-8")).digest()
+    return base64.urlsafe_b64encode(key)
+
+
+cipher = Fernet(get_key())
+
+
+def encrypt_frame(data):
+    # data have 4 byte length and then body, we encrypt the body only
+    body = data[LENGTH.size:]
+    secret = cipher.encrypt(body)
+    # length is change after encrypt so pack it again
+    return LENGTH.pack(len(secret)) + secret
+
+
+def decrypt_body(body):
+    try:
+        return cipher.decrypt(body)
+    except InvalidToken:
+        raise ValueError("wrong key")
+
+
 def frame(message):
     body = json.dumps(message).encode("utf-8")
-    return LENGTH.pack(len(body)) + body
+    return encrypt_frame(LENGTH.pack(len(body)) + body)
 
 
 class Deframer:
@@ -50,7 +82,7 @@ class Deframer:
             end = LENGTH.size + size
             if len(self.buffer) < end:
                 break
-            frames.append(bytes(self.buffer[LENGTH.size:end]))
+            frames.append(decrypt_body(bytes(self.buffer[LENGTH.size:end])))
             del self.buffer[:end]
         return frames
 
@@ -132,7 +164,7 @@ class Peer:
                             struct.error):
                         reply = make_json_frame(ERROR, {"reason": "bad frame"})
                     if reply is not None:
-                        connection.sendall(reply)
+                        connection.sendall(encrypt_frame(reply))
         except (ValueError, OSError):
             pass
         finally:
@@ -301,7 +333,7 @@ class Peer:
                     link = self.link(ip, port, files=True)
                     link.sendall(frame(self.hello()))
                     for count, data in enumerate(file_to_frames(path, tid)):
-                        link.sendall(data)
+                        link.sendall(encrypt_frame(data))
                         entry["done"] = min(count, entry["total"])
                     deframer = Deframer()
                     link.settimeout(POLL_SECONDS)
