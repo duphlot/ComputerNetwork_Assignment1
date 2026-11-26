@@ -29,6 +29,7 @@ Requirement:
 """
 import socket
 import threading
+import zlib
 from .response import *
 from .httpadapter import HttpAdapter
 from .dictionary import CaseInsensitiveDict
@@ -78,7 +79,7 @@ def forward_request(host, port, request):
         ).encode('utf-8')
 
 
-def resolve_routing_policy(hostname, routes):
+def resolve_routing_policy(hostname, routes, client_ip=''):
     """
     Handles an routing policy to return the matching proxy_pass.
     It determines the target backend to forward the request to.
@@ -105,6 +106,9 @@ def resolve_routing_policy(hostname, routes):
             # Use a dummy host to raise an invalid connection
             proxy_host = '127.0.0.1'
             proxy_port = '9000'
+        elif len(proxy_map) > 1:
+            chosen = proxy_map[zlib.crc32(client_ip.encode()) % len(proxy_map)]
+            proxy_host, proxy_port = chosen.split(":", 2)
         elif len(value) == 1:
             proxy_host, proxy_port = proxy_map[0].split(":", 2)
         #elif: # apply the policy handling 
@@ -150,7 +154,7 @@ def handle_client(ip, port, conn, addr, routes):
 
     # Resolve the matching destination in routes and need conver port
     # to integer value
-    resolved_host, resolved_port = resolve_routing_policy(hostname, routes)
+    resolved_host, resolved_port = resolve_routing_policy(hostname, routes, addr[0])
     try:
         resolved_port = int(resolved_port)
     except ValueError:
@@ -194,11 +198,11 @@ def run_proxy(ip, port, routes):
         print("[Proxy] Listening on IP {} port {}".format(ip,port))
         while True:
             conn, addr = proxy.accept()
-            #
-            #  TODO: implement the step of the client incomping connection
-            #        using multi-thread programming with the
-            #        provided handle_client routine
-            #
+            threading.Thread(
+                target=handle_client,
+                args=(ip, port, conn, addr, routes),
+                daemon=True
+            ).start()
     except socket.error as e:
       print("Socket error: {}".format(e))
 
