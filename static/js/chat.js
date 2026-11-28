@@ -119,10 +119,18 @@ function showMessages(all) {
 
 async function poll() {
 	if (!state.name) return;
+	if ($('relay').checked) return pollServer();
 	const key = state.kind === 'channel' ? 'channel=' : 'peer=';
 	const query = 'kind=' + state.kind + '&' + key + encodeURIComponent(state.name) + '&after=' + state.last;
 	const body = await api('/peer-messages?' + query);
 	if (body.messages.length || state.last === 0) showMessages(body.messages);
+}
+
+async function pollServer() {
+	const key = state.kind === 'channel' ? 'channel=' : 'to=';
+	const body = await api('/get-messages?' + key + encodeURIComponent(state.name) + '&after=' + state.last);
+	const messages = body.messages.map(message => ({ id: message.id, from: message.sender, text: message.text, at: message.sent_at, incoming: message.sender !== state.me }));
+	if (messages.length || state.last === 0) showMessages(messages);
 }
 
 async function link(peers) {
@@ -208,14 +216,18 @@ $('compose').onsubmit = async event => {
 	const text = $('text').value.trim();
 	if (!text || !state.name) return;
 	try {
-		if (state.kind === 'channel') {
+		if ($('relay').checked) {
+			const target = state.kind === 'channel' ? { channel: state.name } : { to: state.name };
+			await post('/send-message', { ...target, text });
+			tell('Sent through the server');
+		} else if (state.kind === 'channel') {
 			const result = await post('/broadcast-peer', { channel: state.name, text });
-			tell('Sent to ' + result.sent + ' of ' + result.total + ' peers over UDP');
+			tell('Sent to ' + result.sent + ' of ' + result.total + ' peers');
 		} else {
 			const peer = state.peers[state.name];
 			if (!peer) throw new Error(state.name + ' is not online');
 			await post('/send-peer', { ip: peer.ip, port: peer.port, text });
-			tell('Sent to ' + state.name + ' over UDP');
+			tell('Sent to ' + state.name);
 		}
 		$('text').value = '';
 		await poll();
@@ -243,11 +255,15 @@ async function shareFile(file) {
 		const channel = state.kind === 'channel' ? state.name : undefined;
 		await Promise.all(targets.map((peer, index) => post('/send-file', { ip: peer.ip, port: peer.port, name, channel, own: index === 0 })));
 		state.busy = true;
-		tell('Sending ' + name + ' to ' + targets.length + ' peer(s) over UDP');
+		tell('Sending ' + name + ' to ' + targets.length + ' peer(s)');
 	} catch (error) {
 		fail(error);
 	}
 }
+
+$('relay').onchange = () => {
+	if (state.name) openChat(state.kind, state.name).catch(fail);
+};
 
 $('attach').onclick = () => $('file').click();
 $('file').onchange = () => {
@@ -278,7 +294,7 @@ $('logout').onclick = async () => {
 	const info = { port: peer.port };
 	await post('/submit-info', info);
 	await post('/add-list', {});
-	$('port').textContent = 'UDP peer :' + peer.port;
+	$('port').textContent = 'Port ' + peer.port;
 	$('status').textContent = '';
 	tick();
 })();

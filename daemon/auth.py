@@ -37,6 +37,7 @@ def load_users():
 
 
 users = load_users()
+ONLINE_TIMEOUT = 60
 
 
 def create_user(username, password):
@@ -100,6 +101,7 @@ def create_session(username, ip=None, port=None):
             "port": int(port) if port else None,
             "expires_at": time.monotonic() + 3600,
             "logged_in_at": time.time(),
+            "seen": time.monotonic(),
         }
     return token
 
@@ -119,6 +121,7 @@ def session_user(token):
         if entry["expires_at"] <= time.monotonic():
             del sessions[token]
             return None
+        entry["seen"] = time.monotonic()
         return entry["username"]
 
 
@@ -139,6 +142,7 @@ def online_sessions():
                 "logged_in_at": entry["logged_in_at"],
             }
             for entry in sessions.values()
+            if now - entry["seen"] <= ONLINE_TIMEOUT
         ]
 
 

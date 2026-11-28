@@ -170,7 +170,7 @@ def checksum(msg):
     return ~s & 0xffff
 
 
-def build_tcp_packet(src_ip, dest_ip, src_port, dst_port, seq, ack_seq, syn=0, ack=0, fin=0):
+def build_tcp_packet(src_ip, dest_ip, src_port, dst_port, seq, ack_seq, syn=0, ack=0, fin=0, options=b''):
     """Stitches a structurally flawless 20-byte TCP header.
 
     Args:
@@ -185,7 +185,8 @@ def build_tcp_packet(src_ip, dest_ip, src_port, dst_port, seq, ack_seq, syn=0, a
          fin=0     FIN flag
     """
     flags = (ack << 4) + (syn << 1) + fin
-    offset_res = (5 << 4) + 0  # 20 bytes data offset (5 * 4)
+    # offset_res = (5 << 4) + 0  # 20 bytes data offset (5 * 4)
+    offset_res = (5 + len(options) // 4) << 4
     window = 5840
     urg_ptr = 0
     draft_checksum = 0
@@ -194,7 +195,7 @@ def build_tcp_packet(src_ip, dest_ip, src_port, dst_port, seq, ack_seq, syn=0, a
     tcp_header_temp = struct.pack('!HHLLBBHHH',
         src_port, dst_port, seq, ack_seq,
         offset_res, flags, window, draft_checksum, urg_ptr
-    )
+    ) + options
     
     # Build addressing-header
     address_header = struct.pack('!4s4sBBH',
@@ -209,9 +210,26 @@ def build_tcp_packet(src_ip, dest_ip, src_port, dst_port, seq, ack_seq, syn=0, a
     tcp_header = struct.pack('!HHLLBBHHH',
         src_port, dst_port, seq, ack_seq,
         offset_res, flags, window, tcp_checksum, urg_ptr
-    )
+    ) + options
     
     return tcp_header
+
+
+def build_sack_option(blocks, base):
+    blocks = blocks[:4]
+    if not blocks:
+        return b''
+    option = struct.pack('!BB', 5, 2 + 8 * len(blocks))
+    option += b''.join(struct.pack('!LL', base + start, base + end) for start, end in blocks)
+    return b'\x01' * (-len(option) % 4) + option
+
+
+def parse_sack_option(tcp_packet, base):
+    options = tcp_packet[20:(tcp_packet[12] >> 4) * 4].lstrip(b'\x01')
+    if len(options) < 2 or options[0] != 5:
+        return []
+    return [tuple(edge - base for edge in struct.unpack('!LL', options[i:i + 8]))
+            for i in range(2, min(options[1], len(options)) - 7, 8)]
 
 
 def build_ip_header(src_ip, dest_ip, protocol, payload_len):
@@ -611,8 +629,10 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                         return session
                 
                 # Fallback of the handshake timeout
+                # print(f"[Streap_raw] Handshake timeout for {client_ip}:{client_port}")
                 print(f"[Streap_raw] Handshake failed or timed out for {client_ip}:{client_port}")
                 with handshake_lock:
+                    # handshake_in_progress[client_key] = False
                     handshake_in_progress.pop(client_key, None)
                 remove_packet_queue(client_key)
                 with connections_lock:
@@ -772,6 +792,7 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct, timeout: float = CON
 
             with connections_lock:
                 if client_key not in connections:
+                    # continue
                     return b""
                 session = connections[client_key]
 
@@ -786,6 +807,8 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct, timeout: float = CON
                 
                 with connections_lock:
                     if client_key in connections:
+                        # del connections[client_key]
+                        # remove_packet_queue(client_key)
                         connections[client_key] = session._replace(client_seq=pkt_seq + 1)
 
                 return b""
@@ -828,7 +851,8 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct, timeout: float = CON
                     next_ack = state.recv_base + state.receiver.ack()
                     
                     ack_packet = build_tcp_packet(session.server_ip, client_ip, listen_port, client_port,
-                                                  seq=session.server_seq, ack_seq=next_ack, ack=1)
+                                                  seq=session.server_seq, ack_seq=next_ack, ack=1,
+                                                  options=build_sack_option(state.receiver.sack_blocks(), state.recv_base))
                     ip_header = build_ip_header(session.server_ip, client_ip, socket.IPPROTO_TCP, len(ack_packet))
                     s.sendto(ip_header + ack_packet, (client_ip, 0))
                     print(f"[Streap_raw] Sent ACK for data (Ack={next_ack})")
@@ -950,7 +974,8 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
                     state.flow.on_rwnd(tcph[6])
                     if ack_flag:
 
-                        result = sender.on_ack(tcph[3] - state.send_base, [], now)
+                        result = sender.on_ack(tcph[3] - state.send_base,
+                                               parse_sack_option(tcp_packet, state.send_base), now)
 
                         if result.acked_bytes:
                             deadline = now + CONNECTION_TIMEOUT
@@ -991,6 +1016,9 @@ def close_connection(s: socket.socket, conn_info: conn_struct):
     listen_port = conn_info.server_port
     
     with connections_lock:
+        # if client_key in connections:
+        #     session = connections[client_key]
+        #     del connections[client_key]
         session = connections.pop(client_key, None)
     try:
         if session is not None:

@@ -117,6 +117,18 @@ def unread_count(user, name, channel):
     )
 
 
+def conversation(user, recipient):
+    if not isinstance(recipient, str) or recipient not in auth.users:
+        raise ChatError(404, "no such user")
+    name = "@".join(sorted((user, recipient)))
+    with lock:
+        channel = channels.setdefault(
+            name, {"members": set(), "messages": []}
+        )
+        channel["members"].update((user, recipient))
+    return name
+
+
 def join_channel(user, body):
     name = valid_channel(parse_json(body).get("channel"))
     with lock:
@@ -139,7 +151,7 @@ def list_channels(user):
                     "unread": unread_count(user, name, channel),
                 }
                 for name, channel in sorted(channels.items())
-                if user in channel["members"]
+                if user in channel["members"] and "@" not in name
             ]
         }
 
@@ -155,7 +167,10 @@ def member_channel(user, name):
 
 def post_message(user, body):
     payload = parse_json(body)
-    name = valid_channel(payload.get("channel"))
+    if "to" in payload:
+        name = conversation(user, payload["to"])
+    else:
+        name = valid_channel(payload.get("channel"))
     text = payload.get("text")
     if not isinstance(text, str) or not text.strip():
         raise ChatError(400, "text must be a non-empty string")
@@ -175,7 +190,10 @@ def post_message(user, body):
 
 def get_messages(user, query):
     params = parse_qs(query or "")
-    name = valid_channel(params.get("channel", [None])[0])
+    if "to" in params:
+        name = conversation(user, params["to"][0])
+    else:
+        name = valid_channel(params.get("channel", [None])[0])
     try:
         after = int(params.get("after", ["0"])[0])
     except ValueError:
