@@ -29,7 +29,6 @@ import asyncio
 import inspect
 import json
 import time
-import socket
 
 # Import streaprous raw connection functions
 from streaprous_socket.streaprous_raw_connection import (
@@ -124,46 +123,29 @@ class HttpAdapter:
         # Response handler
         resp = self.response
 
+        # Handle the request
+        msg = conn.recv(1024).decode()
+        req.prepare(msg, routes)
+        print("[HttpAdapter] Invoke handle_client connection {}".format(addr))
+
+        # Handle request hook
+        response = b""
         try:
-            # Handle the request
-            msg = conn.recv(1024).decode()
-            if not msg:
-                return
-            msg = self.complete_request(
-                msg, lambda: conn.recv(1024).decode(errors="replace")
-            )
-            req.prepare(msg, routes)
-            user = self.authenticate(req)
-            guard_response = self.guard(req, user)
-            print("[HttpAdapter] Invoke handle_client connection {}".format(addr))
+            if req.hook:
+                #
+                # TODO: handle for App hook here
+                #
+                response = b""
+            else:
+                # Build response
+                response = resp.build_response(req)
+        except Exception as e:
+            print("[HttpAdapter] Error building response: {}".format(e))
+            response = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"
 
-            # Handle request hook
-            response = b""
-            try:
-                if req.hook:
-                    #
-                    # TODO: handle for App hook here
-                    #
-                    response = b""
-                    response = self.run_hook(req, user)
-                else:
-                    # Build response
-                    response = resp.build_response(req)
-            except Exception as e:
-                print("[HttpAdapter] Error building response: {}".format(e))
-                response = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"
-
-            #print("[HttpAdapter] Response content {}".format(response))
-            if guard_response is not None:
-                response = guard_response
-
-            conn.sendall(response)
-        except socket.timeout:
-            print("[HttpAdapter] Client timed out:", addr)
-        except OSError as error:
-            print("[HttpAdapter] Client connection error:", addr, error)
-        finally:
-            conn.close()
+        #print("[HttpAdapter] Response content {}".format(response))
+        conn.sendall(response)
+        conn.close()
 
     def handle_client_raw(self, raw_socket, conn_info, routes):
         """
@@ -274,7 +256,9 @@ class HttpAdapter:
         if "authorization" in req.headers:
             return self.response.assemble(
                 401, b"401 Unauthorized",
-                extra_headers={"WWW-Authenticate": auth.CHALLENGE},
+                extra_headers={
+                    "WWW-Authenticate": 'Basic realm="StreapRous", charset="UTF-8"'
+                },
             )
         return self.response.assemble(
             303, extra_headers={"Location": "/login.html"}

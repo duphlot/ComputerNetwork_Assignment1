@@ -591,7 +591,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
 
                     syn_flag = (flags & 0x02) >> 1
                     ack_flag = (flags & 0x10) >> 4
-                    if flags & 0x05:  # FIN or RST: client left during handshake
+                    if flags & 0x05:
                         break
                     print(f"[Streap_raw] accept: Received packet in handshake wait - SYN={syn_flag}, ACK={ack_flag}, Seq={pkt_seq}, Ack={pkt_ack}")
 

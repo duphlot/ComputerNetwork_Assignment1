@@ -10,7 +10,6 @@ from urllib.parse import parse_qsl
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 USERS_FILE = os.path.join(ROOT_DIR, "db", "users.json")
-CHALLENGE = 'Basic realm="StreapRous", charset="UTF-8"'
 PAGES_DIR = os.path.join(ROOT_DIR, "www")
 USERNAME = re.compile(r"[A-Za-z0-9_]{3,32}")
 
@@ -158,7 +157,9 @@ def redirect(location, extra_headers=None):
 
 
 def unauthorized(body=b"401 Unauthorized"):
-    return (401, {"WWW-Authenticate": CHALLENGE}, body)
+    return (401, {
+        "WWW-Authenticate": 'Basic realm="StreapRous", charset="UTF-8"'
+    }, body)
 
 
 def login_failed(headers):

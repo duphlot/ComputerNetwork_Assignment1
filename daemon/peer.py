@@ -117,8 +117,7 @@ class Peer:
         self.gates = {}
         self.next_file = 0
         self.running = True
-        self.thread = threading.Thread(target=self.accept_loop, daemon=True)
-        self.thread.start()
+        threading.Thread(target=self.accept_loop, daemon=True).start()
 
     def close(self):
         self.running = False
@@ -150,7 +149,16 @@ class Peer:
                         self.receive(json.loads(body), addr)
                         continue
                     if receiver is None:
-                        receiver = self.file_receiver(addr)
+                        for _ in range(NAME_WAIT):
+                            if self.names.get(addr):
+                                break
+                            time.sleep(0.1)
+                        sender = self.names.get(addr) or "{}_{}".format(*addr)
+                        folder = os.path.join(
+                            DOWNLOAD_DIR, self.username, folder_name(sender)
+                        )
+                        os.makedirs(folder, exist_ok=True)
+                        receiver = FileReceiver(folder)
                     try:
                         reply = receiver.handle(body[0], body[1:])
                     except (ValueError, KeyError, TypeError, OSError,
@@ -166,18 +174,6 @@ class Peer:
     def send(self, connection, data):
         if run_conn_send(self.raw, connection, data) != len(data):
             raise ConnectionError("send failed")
-
-    def file_receiver(self, addr):
-        sender = None
-        for _ in range(NAME_WAIT):
-            sender = self.names.get(addr)
-            if sender:
-                break
-            time.sleep(0.1)
-        sender = sender or "{}_{}".format(*addr)
-        folder = os.path.join(DOWNLOAD_DIR, self.username, folder_name(sender))
-        os.makedirs(folder, exist_ok=True)
-        return FileReceiver(folder)
 
     def receive(self, message, addr):
         try:
@@ -245,26 +241,8 @@ class Peer:
             return False
         return True
 
-    def connect(self, ip, port, name=None):
-        if not self.deliver(ip, port, self.hello()):
-            raise ChatError(502, "could not reach peer")
-        with self.lock:
-            self.connected[(ip, port)] = time.time()
-            if name:
-                self.known[name] = (ip, port)
-
     def hello(self):
         return {"type": "hello", "from": self.username, "port": self.port}
-
-    def send_direct(self, ip, port, text):
-        with self.lock:
-            if (ip, port) not in self.connected:
-                raise ChatError(409, "connect to the peer first")
-        message = {"type": "direct", "from": self.username, "text": text}
-        if not self.deliver(ip, port, message):
-            raise ChatError(502, "could not reach peer")
-        peer = self.name_of(ip, port)
-        return self.record("direct", peer, self.username, None, text, False)
 
     def name_of(self, ip, port):
         with self.lock:
@@ -272,136 +250,6 @@ class Peer:
                 if address == (ip, port):
                     return name
         return "{}:{}".format(ip, port)
-
-    def broadcast(self, text, channel=None):
-        with self.lock:
-            targets = list(self.connected)
-        message = {"type": "direct", "from": self.username, "text": text}
-        if channel:
-            message = {"type": "channel", "from": self.username,
-                       "channel": channel, "text": text}
-        sent = sum(self.deliver(ip, port, message) for ip, port in targets)
-        if channel:
-            self.record("channel", None, self.username, channel, text, False)
-        elif targets:
-            self.record("direct", "*", self.username, None, text, False)
-        return {"sent": sent, "total": len(targets)}
-
-    def send_channel(self, channel, text, members):
-        targets = [m for m in members if m["username"] != self.username]
-        message = {"type": "channel", "from": self.username,
-                   "channel": channel, "text": text}
-        sent = sum(
-            self.deliver(m["ip"], m["port"], message) for m in targets
-        )
-        self.record("channel", None, self.username, channel, text, False)
-        return {"sent": sent, "total": len(targets)}
-
-    def send_file(self, ip, port, name, channel=None, own=True):
-        with self.lock:
-            if (ip, port) not in self.connected:
-                raise ChatError(409, "connect to the peer first")
-        folder = os.path.join(SHARE_DIR, self.username)
-        os.makedirs(folder, exist_ok=True)
-        folder = os.path.realpath(folder)
-        path = os.path.realpath(os.path.join(folder, name))
-        if os.path.dirname(path) != folder or not os.path.isfile(path):
-            raise ChatError(404, "file not found in your share folder")
-        size = os.path.getsize(path)
-        if size > MAX_FILE:
-            raise ChatError(413, "file too large")
-        peer = self.name_of(ip, port)
-        with self.lock:
-            self.next_file += 1
-            tid = self.next_file
-            entry = {
-                "id": tid, "name": name, "peer": peer, "size": size,
-                "done": 0, "total": count_chunks(size),
-                "state": "sending", "reason": None,
-            }
-            self.transfers[tid] = entry
-            gate = self.gates.setdefault((ip, port), threading.Lock())
-
-        def run():
-            with gate:
-                try:
-                    link = self.link(ip, port, files=True)
-                    self.send(link, frame(self.hello()))
-                    for count, data in enumerate(file_to_frames(path, tid)):
-                        self.send(link, encrypt_frame(data))
-                        entry["done"] = min(count, entry["total"])
-                    deframer = Deframer()
-                    while entry["state"] == "sending":
-                        data = run_conn_recv(self.raw, link)
-                        if not data:
-                            raise ConnectionError("peer closed")
-                        for body in deframer.feed(data):
-                            info = json.loads(body[1:])
-                            if info.get("id") == tid:
-                                ok = body[0] == OK
-                                entry["state"] = "done" if ok else "failed"
-                                entry["reason"] = info.get("reason")
-                                if ok:
-                                    notice = "sent the file " + name
-                                    message = {
-                                        "type": "channel" if channel else "direct",
-                                        "from": self.username, "text": notice,
-                                        "file": name, "channel": channel,
-                                    }
-                                    self.deliver(ip, port, message)
-                                    if own:
-                                        self.record(
-                                            message["type"],
-                                            None if channel else peer,
-                                            self.username, channel, notice,
-                                            False, name,
-                                        )
-                    self.drop(ip, port, files=True)
-                except (ConnectionError, OSError, ValueError) as error:
-                    self.drop(ip, port, files=True)
-                    entry["state"] = "failed"
-                    entry["reason"] = str(error) or "error"
-
-        threading.Thread(target=run, daemon=True).start()
-        return dict(entry)
-
-    def file_status(self):
-        with self.lock:
-            return {"transfers": [dict(t) for t in self.transfers.values()]}
-
-    def messages(self, kind, key, after=0):
-        with self.lock:
-            found = [
-                dict(entry) for entry in self.history
-                if entry["id"] > after and self.belongs(entry, kind, key)
-            ]
-            if found:
-                cursor = (kind, key)
-                self.cursors[cursor] = max(
-                    self.cursors.get(cursor, 0), found[-1]["id"]
-                )
-            return {"messages": found}
-
-    def belongs(self, entry, kind, key):
-        if entry["kind"] != kind:
-            return False
-        if kind == "channel":
-            return entry["channel"] == key
-        return entry["peer"] == key
-
-    def notifications(self):
-        unread = {"direct": {}, "channel": {}}
-        with self.lock:
-            for entry in self.history:
-                if not entry["incoming"]:
-                    continue
-                key = entry["channel"] or entry["peer"]
-                seen = self.cursors.get((entry["kind"], key), 0)
-                if entry["id"] > seen:
-                    bucket = unread[entry["kind"]]
-                    bucket[key] = bucket.get(key, 0) + 1
-        total = sum(sum(bucket.values()) for bucket in unread.values())
-        return {"unread": unread, "total": total}
 
 
 def require(user):
@@ -429,7 +277,12 @@ def connect(user, body):
     name = payload.get("username")
     if name is not None and not isinstance(name, str):
         raise ChatError(400, "username must be a string")
-    owner.connect(ip, port, name)
+    if not owner.deliver(ip, port, owner.hello()):
+        raise ChatError(502, "could not reach peer")
+    with owner.lock:
+        owner.connected[(ip, port)] = time.time()
+        if name:
+            owner.known[name] = (ip, port)
     return {"connected": "{}:{}".format(ip, port)}
 
 
@@ -437,7 +290,15 @@ def send_direct(user, body):
     owner = require(user)
     payload = parse_json(body)
     ip, port = parse_address(payload)
-    return owner.send_direct(ip, port, check_text(payload.get("text")))
+    text = check_text(payload.get("text"))
+    with owner.lock:
+        if (ip, port) not in owner.connected:
+            raise ChatError(409, "connect to the peer first")
+    message = {"type": "direct", "from": owner.username, "text": text}
+    if not owner.deliver(ip, port, message):
+        raise ChatError(502, "could not reach peer")
+    peer = owner.name_of(ip, port)
+    return owner.record("direct", peer, owner.username, None, text, False)
 
 
 def broadcast(user, body):
@@ -446,20 +307,19 @@ def broadcast(user, body):
     channel = payload.get("channel")
     if channel is not None:
         channel = valid_channel(channel)
-    return owner.broadcast(check_text(payload.get("text")), channel)
-
-
-def parse_members(members):
-    if not isinstance(members, list):
-        raise ChatError(400, "members must be a list")
-    parsed = []
-    for member in members:
-        if not isinstance(member, dict) or not isinstance(
-                member.get("username"), str):
-            raise ChatError(400, "each member needs a username")
-        ip, port = parse_address(member)
-        parsed.append({"username": member["username"], "ip": ip, "port": port})
-    return parsed
+    text = check_text(payload.get("text"))
+    with owner.lock:
+        targets = list(owner.connected)
+    message = {"type": "direct", "from": owner.username, "text": text}
+    if channel:
+        message = {"type": "channel", "from": owner.username,
+                   "channel": channel, "text": text}
+    sent = sum(owner.deliver(ip, port, message) for ip, port in targets)
+    if channel:
+        owner.record("channel", None, owner.username, channel, text, False)
+    elif targets:
+        owner.record("direct", "*", owner.username, None, text, False)
+    return {"sent": sent, "total": len(targets)}
 
 
 def send_channel(user, body):
@@ -468,10 +328,25 @@ def send_channel(user, body):
     channel = valid_channel(payload.get("channel"))
     text = check_text(payload.get("text"))
     if "members" in payload:
-        members = parse_members(payload["members"])
+        if not isinstance(payload["members"], list):
+            raise ChatError(400, "members must be a list")
+        members = []
+        for member in payload["members"]:
+            if not isinstance(member, dict) or not isinstance(
+                    member.get("username"), str):
+                raise ChatError(400, "each member needs a username")
+            ip, port = parse_address(member)
+            members.append(
+                {"username": member["username"], "ip": ip, "port": port}
+            )
     else:
         members = chat.active_members(channel)
-    return owner.send_channel(channel, text, members)
+    targets = [m for m in members if m["username"] != owner.username]
+    message = {"type": "channel", "from": owner.username,
+               "channel": channel, "text": text}
+    sent = sum(owner.deliver(m["ip"], m["port"], message) for m in targets)
+    owner.record("channel", None, owner.username, channel, text, False)
+    return {"sent": sent, "total": len(targets)}
 
 
 def read_messages(user, query):
@@ -492,11 +367,35 @@ def read_messages(user, query):
             raise ChatError(400, "peer is required")
     else:
         raise ChatError(400, "kind must be direct or channel")
-    return owner.messages(kind, key, after)
+    field = "channel" if kind == "channel" else "peer"
+    with owner.lock:
+        found = [
+            dict(entry) for entry in owner.history
+            if entry["id"] > after and entry["kind"] == kind
+            and entry[field] == key
+        ]
+        if found:
+            cursor = (kind, key)
+            owner.cursors[cursor] = max(
+                owner.cursors.get(cursor, 0), found[-1]["id"]
+            )
+        return {"messages": found}
 
 
 def notifications(user):
-    return require(user).notifications()
+    owner = require(user)
+    unread = {"direct": {}, "channel": {}}
+    with owner.lock:
+        for entry in owner.history:
+            if not entry["incoming"]:
+                continue
+            key = entry["channel"] or entry["peer"]
+            seen = owner.cursors.get((entry["kind"], key), 0)
+            if entry["id"] > seen:
+                bucket = unread[entry["kind"]]
+                bucket[key] = bucket.get(key, 0) + 1
+    total = sum(sum(bucket.values()) for bucket in unread.values())
+    return {"unread": unread, "total": total}
 
 
 def send_file(user, body):
@@ -509,7 +408,73 @@ def send_file(user, body):
     channel = payload.get("channel")
     if channel is not None:
         channel = valid_channel(channel)
-    return owner.send_file(ip, port, name, channel, payload.get("own") is not False)
+    own = payload.get("own") is not False
+    with owner.lock:
+        if (ip, port) not in owner.connected:
+            raise ChatError(409, "connect to the peer first")
+    folder = os.path.join(SHARE_DIR, owner.username)
+    os.makedirs(folder, exist_ok=True)
+    folder = os.path.realpath(folder)
+    path = os.path.realpath(os.path.join(folder, name))
+    if os.path.dirname(path) != folder or not os.path.isfile(path):
+        raise ChatError(404, "file not found in your share folder")
+    size = os.path.getsize(path)
+    if size > MAX_FILE:
+        raise ChatError(413, "file too large")
+    peer = owner.name_of(ip, port)
+    with owner.lock:
+        owner.next_file += 1
+        tid = owner.next_file
+        entry = {
+            "id": tid, "name": name, "peer": peer, "size": size,
+            "done": 0, "total": count_chunks(size),
+            "state": "sending", "reason": None,
+        }
+        owner.transfers[tid] = entry
+        gate = owner.gates.setdefault((ip, port), threading.Lock())
+
+    def run():
+        with gate:
+            try:
+                link = owner.link(ip, port, files=True)
+                owner.send(link, frame(owner.hello()))
+                for count, data in enumerate(file_to_frames(path, tid)):
+                    owner.send(link, encrypt_frame(data))
+                    entry["done"] = min(count, entry["total"])
+                deframer = Deframer()
+                while entry["state"] == "sending":
+                    data = run_conn_recv(owner.raw, link)
+                    if not data:
+                        raise ConnectionError("peer closed")
+                    for body in deframer.feed(data):
+                        info = json.loads(body[1:])
+                        if info.get("id") == tid:
+                            ok = body[0] == OK
+                            entry["state"] = "done" if ok else "failed"
+                            entry["reason"] = info.get("reason")
+                            if ok:
+                                notice = "sent the file " + name
+                                message = {
+                                    "type": "channel" if channel else "direct",
+                                    "from": owner.username, "text": notice,
+                                    "file": name, "channel": channel,
+                                }
+                                owner.deliver(ip, port, message)
+                                if own:
+                                    owner.record(
+                                        message["type"],
+                                        None if channel else peer,
+                                        owner.username, channel, notice,
+                                        False, name,
+                                    )
+                owner.drop(ip, port, files=True)
+            except (ConnectionError, OSError, ValueError) as error:
+                owner.drop(ip, port, files=True)
+                entry["state"] = "failed"
+                entry["reason"] = str(error) or "error"
+
+    threading.Thread(target=run, daemon=True).start()
+    return dict(entry)
 
 
 def upload_file(user, body):
@@ -556,4 +521,6 @@ def download_file(user, query):
 
 
 def file_status(user):
-    return require(user).file_status()
+    owner = require(user)
+    with owner.lock:
+        return {"transfers": [dict(t) for t in owner.transfers.values()]}
