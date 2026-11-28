@@ -221,7 +221,8 @@ $('compose').onsubmit = async event => {
 			await post('/send-message', { ...target, text });
 			tell('Sent through the server');
 		} else if (state.kind === 'channel') {
-			const result = await post('/broadcast-peer', { channel: state.name, text });
+			const body = await api('/channel-members?channel=' + encodeURIComponent(state.name));
+			const result = await post('/send-channel', { channel: state.name, text, members: body.members });
 			tell('Sent to ' + result.sent + ' of ' + result.total + ' peers');
 		} else {
 			const peer = state.peers[state.name];
