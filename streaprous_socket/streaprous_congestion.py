@@ -46,7 +46,7 @@ class Reno:
     def on_loss(self):
         """solve the event of packet loss (timeout)."""
 
-        self.ssthresh = int(max(self.window / 2, 2 * MSS)
+        self.ssthresh = int(max(self.window / 2, 2 * MSS))
         self.window = int(MSS)
         self.dup_ack_count = 0
         self.state = RenoState.SLOW_START
