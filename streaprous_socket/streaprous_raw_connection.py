@@ -979,10 +979,12 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
 
                         if result.acked_bytes:
                             deadline = now + CONNECTION_TIMEOUT
-                            state.reno.on_ack()
 
-                        if result.is_dup and not has_data:
-                            state.reno.on_dup_ack()
+                        if result.is_dup:
+                            if not has_data:
+                                state.reno.on_dup_ack()
+                        elif result.acked_bytes:
+                            state.reno.on_ack()
 
             if sender.timeout(now):
 
