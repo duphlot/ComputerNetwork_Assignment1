@@ -170,7 +170,7 @@ def checksum(msg):
     return ~s & 0xffff
 
 
-def build_tcp_packet(src_ip, dest_ip, src_port, dst_port, seq, ack_seq, syn=0, ack=0, fin=0, options=b''):
+def build_tcp_packet(src_ip, dest_ip, src_port, dst_port, seq, ack_seq, syn=0, ack=0, fin=0, options=b'', window=5840):
     """Stitches a structurally flawless 20-byte TCP header.
 
     Args:
@@ -187,7 +187,7 @@ def build_tcp_packet(src_ip, dest_ip, src_port, dst_port, seq, ack_seq, syn=0, a
     flags = (ack << 4) + (syn << 1) + fin
     # offset_res = (5 << 4) + 0  # 20 bytes data offset (5 * 4)
     offset_res = (5 + len(options) // 4) << 4
-    window = 5840
+    # window = 5840
     urg_ptr = 0
     draft_checksum = 0
 
@@ -852,6 +852,7 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct, timeout: float = CON
                     
                     ack_packet = build_tcp_packet(session.server_ip, client_ip, listen_port, client_port,
                                                   seq=session.server_seq, ack_seq=next_ack, ack=1,
+                                                  window=state.receiver.rwnd(),
                                                   options=build_sack_option(state.receiver.sack_blocks(), state.recv_base))
                     ip_header = build_ip_header(session.server_ip, client_ip, socket.IPPROTO_TCP, len(ack_packet))
                     s.sendto(ip_header + ack_packet, (client_ip, 0))
@@ -929,17 +930,13 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
             now = time.monotonic()
             if now >= deadline:
                 raise socket.timeout("client did not acknowledge data")
-            in_flight = sender.bytes_in_flight()
-
-
-            flow_room = state.flow.allowed(in_flight)
-
-
-            congestion_room = max(0, state.reno.window - in_flight)
-
-
-            resend = sum(len(record["data"]) for record in sender.unacked.values() if record["due"])
-            for seq, data in sender.next_segments(min(flow_room, congestion_room) + resend, now):
+            lost = sum(len(record["data"]) for record in sender.unacked.values() if record["due"])
+            pipe = sender.bytes_in_flight() - lost
+            room = min(state.flow.allowed(pipe), max(0, state.reno.window - pipe))
+            earliest = sender.unacked[min(sender.unacked)] if sender.unacked else None
+            if earliest and earliest["due"]:
+                room = max(room, len(earliest["data"]))
+            for seq, data in sender.next_segments(room, now):
                 send_tcp_data_segment(
                     s, listen_ip, client_ip, listen_port, client_port,
                     seq=state.send_base + seq, ack_seq=session.client_seq, payload=data
