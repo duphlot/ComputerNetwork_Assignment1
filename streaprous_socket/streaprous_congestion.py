@@ -1,0 +1,52 @@
+from .streaprous_reliability import MSS
+from enum import Enum
+INITIAL_WINDOW = MSS
+
+
+class RenoState(Enum):
+    SLOW_START = 1
+    CONGESTION_AVOIDANCE = 2
+    FAST_RECOVERY = 3
+
+
+class Reno:
+    def __init__(self, initial_window=INITIAL_WINDOW , ssthresh = 64 * 1024):
+        # cwnd = 1 MSS, ssthresh = 64 KB
+        self.window = int(initial_window)
+        self.ssthresh = int(ssthresh)
+        self.dup_ack_count = 0
+        self.state = RenoState.SLOW_START
+
+    def on_ack(self):
+        """solve the event of receiving an ACK."""
+        self.dup_ack_count = 0 
+
+        if self.state == RenoState.SLOW_START:
+            self.window += MSS
+            if self.window >= self.ssthresh:
+                self.state = RenoState.CONGESTION_AVOIDANCE
+        elif self.state == RenoState.CONGESTION_AVOIDANCE:
+            self.window += int(MSS * (MSS / self.window))
+
+        elif self.state == RenoState.FAST_RECOVERY:
+            self.window = self.ssthresh
+            self.state = RenoState.CONGESTION_AVOIDANCE
+
+    def on_dup_ack(self):
+        """solve the event of receiving a duplicate ACK."""
+        if self.state == RenoState.FAST_RECOVERY:
+            self.window += MSS
+        else:
+            self.dup_ack_count += 1
+            if self.dup_ack_count == 3:
+                self.ssthresh = int(max(self.window / 2, 2 * MSS))
+                self.window = self.ssthresh + 3 * MSS
+                self.state = RenoState.FAST_RECOVERY
+
+    def on_loss(self):
+        """solve the event of packet loss (timeout)."""
+
+        self.ssthresh = int(max(self.window / 2, 2 * MSS))
+        self.window = int(MSS)
+        self.dup_ack_count = 0
+        self.state = RenoState.SLOW_START

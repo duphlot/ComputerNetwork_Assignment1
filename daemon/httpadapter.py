@@ -23,9 +23,11 @@ Request and Response objects to handle client-server communication.
 from .request import Request
 from .response import Response
 from .dictionary import CaseInsensitiveDict
+from . import auth
 
 import asyncio
 import inspect
+import json
 import time
 
 # Import streaprous raw connection functions
@@ -164,42 +166,145 @@ class HttpAdapter:
 
         print("[HttpAdapter] Invoke handle_client_raw for {}:{}".format(conn_info.client_ip, conn_info.client_port))
 
-        # Receive data using streaprous raw connection
-        data = run_conn_recv(raw_socket, conn_info)
-        
-        if not data:
-            print("[HttpAdapter] No data received or connection closed")
-            return
+        try:
+            # Receive data using streaprous raw connection
+            data = run_conn_recv(raw_socket, conn_info)
+            if not data:
+                print("[HttpAdapter] No data received or connection closed")
+                return
 
-        # Prepare request
-        msg = data.decode("utf-8")
-        req.prepare(msg, routes)
-        
-        # Handle request hook
-        if req.hook:
+            # Prepare request
+            msg = data.decode("utf-8")
+            msg = self.complete_request(
+                msg,
+                lambda: (run_conn_recv(raw_socket, conn_info) or b"").decode(
+                    "utf-8", errors="replace"
+                ),
+            )
+            req.prepare(msg, routes)
+            user = self.authenticate(req)
+            guard_response = self.guard(req, user)
+
+            # Handle request hook
+            if req.hook:
+                #
+                # TODO: handle for App hook here
+                #
+                response = ""
+                response = self.run_hook(req, user)
+            else:
+                # Build response - returns bytes
+                response = resp.build_response(req)
+
+            if guard_response is not None:
+                response = guard_response
+
+            # Send response using streaprous raw connection
+            response = response if isinstance(response, bytes) else response.encode("utf-8")
+            print(f"[HttpAdapter] HTTP Response ({len(response)} bytes): {response[:200]}")
             #
-            # TODO: handle for App hook here
+            # TODO run_conn_send packet
+            # run_conn_send(..)
+            if run_conn_send(raw_socket, conn_info, response) < 0:
+                return
+
+            # Wait longer to ensure response is transmitted, client processes it, and sends ACK
+            import time
+            time.sleep(5.0)
+        except OSError as error:
+            print("[HttpAdapter] Client connection error:", self.connaddr, error)
+        finally:
+            # Close connection with FIN packet
             #
-            response = ""
-        else:
-            # Build response - returns bytes
-            response = resp.build_response(req)
-        
-        # Send response using streaprous raw connection
-        response = response if isinstance(response, bytes) else response.encode("utf-8")
-        print(f"[HttpAdapter] HTTP Response ({len(response)} bytes): {response[:200]}")
-        #
-        # TODO run_conn_send packet
-        # run_conn_send(..)
-        
-        # Wait longer to ensure response is transmitted, client processes it, and sends ACK
-        import time
-        time.sleep(5.0)
-        
-        # Close connection with FIN packet
-        #
-        # TODO run_conn_send packet
-        # close_connection(...)
+            # TODO run_conn_send packet
+            # close_connection(...)
+            close_connection(raw_socket, conn_info)
+
+    def complete_request(self, msg, read_more):
+        while True:
+            head, separator, body = msg.partition("\r\n\r\n")
+            length = self.body_length(head)
+            if separator and len(body.encode("utf-8")) >= length:
+                return msg
+            chunk = read_more()
+            if not chunk:
+                raise ConnectionError("client closed before request was complete")
+            msg += chunk
+
+    def body_length(self, head):
+        for line in head.split("\r\n")[1:]:
+            name, _, value = line.partition(":")
+            if name.strip().lower() == "content-length":
+                try:
+                    return int(value.strip())
+                except ValueError:
+                    return 0
+        return 0
+
+    def authenticate(self, req):
+        user = auth.session_user(req.cookies.get("session"))
+        if user is None and req.auth and auth.verify_user(*req.auth):
+            user = req.auth[0]
+        return user
+
+    def guard(self, req, user):
+        open_pages = ("/login.html", "/register.html")
+        if user is not None or req.hook or req.path in open_pages:
+            return None
+        if not req.path.endswith(".html"):
+            return None
+        if "authorization" in req.headers:
+            return self.response.assemble(
+                401, b"401 Unauthorized",
+                extra_headers={
+                    "WWW-Authenticate": 'Basic realm="StreapRous", charset="UTF-8"'
+                },
+            )
+        return self.response.assemble(
+            303, extra_headers={"Location": "/login.html"}
+        )
+
+    def run_hook(self, req, user):
+        if not req.hook:
+            return None
+        try:
+            peer = self.connaddr or (None, None)
+            values = {
+                "x-user": user,
+                "x-session": req.cookies.get("session"),
+                "x-peer-ip": peer[0],
+                "x-peer-port": peer[1],
+                "x-query": req.query or None,
+            }
+            for name in values:
+                req.headers.pop(name, None)
+            req.headers.update(
+                {name: str(value) for name, value in values.items()
+                 if value is not None}
+            )
+            result = req.hook(req.headers, req.body)
+            if inspect.isawaitable(result):
+                result = asyncio.run(result)
+            return self.build_hook_response(result)
+        except Exception as e:
+            print("[HttpAdapter] Error running hook: {}".format(e))
+            return self.response.assemble(500)
+
+    def build_hook_response(self, result):
+        content_type = "application/json"
+        extra_headers = {}
+        status = 200
+        if isinstance(result, tuple):
+            status, extra_headers, result = result
+            extra_headers = dict(extra_headers)
+            content_type = extra_headers.pop("Content-Type", "text/html")
+        if isinstance(result, (dict, list)):
+            result = json.dumps(result)
+        if isinstance(result, str):
+            result = result.encode("utf-8")
+        return self.response.assemble(
+            status, result or b"", content_type, extra_headers
+        )
 
     async def handle_client_coroutine(self, reader, writer):
         """
